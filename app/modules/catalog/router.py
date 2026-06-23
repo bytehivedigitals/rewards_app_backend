@@ -1,0 +1,136 @@
+"""Catalog endpoints — categories, products, and offers."""
+
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends
+from sqlalchemy import select, func, and_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import NotFoundError
+from app.db.session import get_db
+from app.dependencies import get_optional_current_user
+from app.models.product import Product, ProductCategory, Offer, ProductImage
+
+router = APIRouter(prefix="/catalog", tags=["Catalog"])
+
+
+def _product_to_dict(product: Product) -> dict:
+    """Convert a Product ORM object to a response dict."""
+    now = datetime.now(timezone.utc)
+
+    # Find active offer
+    active_offer = None
+    for offer in product.offers or []:
+        if (offer.status == "ACTIVE"
+                and offer.start_datetime <= now
+                and offer.end_datetime >= now):
+            active_offer = {
+                "id": str(offer.id),
+                "offer_name": offer.offer_name,
+                "discount_type": offer.discount_type,
+                "discount_value": offer.discount_value,
+                "end_datetime": offer.end_datetime.isoformat() if offer.end_datetime else None,
+            }
+            break
+
+    # Apply offer to price
+    effective_price = product.points_price
+    if active_offer and active_offer["discount_type"] == "POINTS_REDUCTION":
+        effective_price = product.points_price - active_offer["discount_value"]
+
+    return {
+        "id": str(product.id),
+        "name": product.name,
+        "description": product.description,
+        "emoji": product.emoji,
+        "category_id": str(product.category_id),
+        "category_name": product.category.name if product.category else None,
+        "points_price": product.points_price,
+        "effective_points_price": max(effective_price, 0),
+        "mrp": float(product.mrp) if product.mrp else None,
+        "stock": product.stock,
+        "status": product.status,
+        "images": [
+            {
+                "id": str(img.id),
+                "image_url": img.image_url,
+                "is_primary": img.is_primary,
+            }
+            for img in (product.images or [])
+        ],
+        "active_offer": active_offer,
+        "created_at": product.created_at.isoformat() if product.created_at else None,
+    }
+
+
+@router.get("/categories")
+async def list_categories(db: AsyncSession = Depends(get_db)):
+    """List all active product categories."""
+    result = await db.execute(
+        select(ProductCategory)
+        .where(ProductCategory.status == "ACTIVE")
+        .order_by(ProductCategory.display_order)
+    )
+    categories = result.scalars().all()
+    return [
+        {
+            "id": str(c.id),
+            "name": c.name,
+            "icon_url": c.icon_url,
+            "display_order": c.display_order,
+            "status": c.status,
+        }
+        for c in categories
+    ]
+
+
+@router.get("/products")
+async def list_products(
+    category_id: str = None,
+    search: str = None,
+    page: int = 1,
+    limit: int = 20,
+    db: AsyncSession = Depends(get_db),
+):
+    """List products with optional filters."""
+    query = select(Product).where(Product.status == "ACTIVE")
+
+    if category_id:
+        query = query.where(Product.category_id == category_id)
+
+    if search:
+        search_term = f"%{search}%"
+        query = query.where(
+            Product.name.ilike(search_term) | Product.description.ilike(search_term)
+        )
+
+    query = query.order_by(Product.created_at.desc())
+
+    # Count
+    count_query = select(func.count()).select_from(query.subquery())
+    total_result = await db.execute(count_query)
+    total = total_result.scalar() or 0
+
+    offset = (page - 1) * limit
+    result = await db.execute(query.offset(offset).limit(limit))
+    products = result.scalars().all()
+
+    return {
+        "items": [_product_to_dict(p) for p in products],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit if limit > 0 else 0,
+    }
+
+
+@router.get("/products/{product_id}")
+async def get_product(
+    product_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Get a single product's full details."""
+    result = await db.execute(select(Product).where(Product.id == product_id))
+    product = result.scalar_one_or_none()
+    if not product:
+        raise NotFoundError("Product not found")
+    return _product_to_dict(product)

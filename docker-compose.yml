@@ -1,0 +1,41 @@
+# ── Upahaar Rewards Backend — Docker Compose ──────────────────────
+# Runs the FastAPI backend with optional PostgreSQL for local dev.
+# For production, the app connects to NileDB (cloud PostgreSQL).
+
+version: "3.9"
+
+services:
+  api:
+    build: .
+    container_name: upahaar-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./uploads:/app/uploads
+      - ./app:/app/app
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # Uncomment for local PostgreSQL development:
+  # db:
+  #   image: postgres:16-alpine
+  #   container_name: upahaar-db
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_DB: upahaarapp
+  #     POSTGRES_USER: upahaar
+  #     POSTGRES_PASSWORD: upahaar_secret
+  #   ports:
+  #     - "5432:5432"
+  #   volumes:
+  #     - pgdata:/var/lib/postgresql/data
+
+# volumes:
+#   pgdata:

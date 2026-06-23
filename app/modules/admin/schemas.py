@@ -1,0 +1,86 @@
+"""Pydantic schemas for admin operations."""
+
+from pydantic import BaseModel
+from typing import Optional
+
+
+class ApproveBillRequest(BaseModel):
+    purchase_amount: Optional[float] = None
+
+
+class RejectBillRequest(BaseModel):
+    rejection_reason: str
+
+
+class AdjustPointsRequest(BaseModel):
+    points: int
+    reason: str
+
+
+class BanUserRequest(BaseModel):
+    reason: str
+
+
+class CreateProductRequest(BaseModel):
+    name: str
+    description: Optional[str] = None
+    emoji: Optional[str] = None
+    category_id: str
+    points_price: int
+    mrp: Optional[float] = None
+    stock: int = 0
+
+
+class UpdateProductRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    emoji: Optional[str] = None
+    category_id: Optional[str] = None
+    points_price: Optional[int] = None
+    mrp: Optional[float] = None
+    stock: Optional[int] = None
+    status: Optional[str] = None
+
+
+class CreateCategoryRequest(BaseModel):
+    name: str
+    icon_url: Optional[str] = None
+    display_order: int = 0
+
+
+class CreateOfferRequest(BaseModel):
+    product_id: str
+    offer_name: str
+    discount_type: str
+    discount_value: int
+    start_datetime: str
+    end_datetime: str
+
+
+class UpdateRedemptionStatusRequest(BaseModel):
+    status: str
+    tracking_number: Optional[str] = None
+    courier_name: Optional[str] = None
+    cancel_reason: Optional[str] = None
+
+
+class CreatePointsRuleRequest(BaseModel):
+    rule_name: str
+    rule_type: str
+    config: dict
+    active_from: Optional[str] = None
+    active_to: Optional[str] = None
+
+
+class BroadcastNotificationRequest(BaseModel):
+    title: str
+    body: str
+    type: str = "BROADCAST"
+    segment: Optional[str] = None  # all, specific
+
+
+class CreateAdminRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    role: str = "SUPPORT_STAFF"
