@@ -1,10 +1,11 @@
 """FastAPI application entry point for the Upahaar Rewards Platform."""
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException as FastAPIHTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+import traceback
 
 from app.config import settings
 from app.core.security import hash_password
@@ -133,6 +134,23 @@ else:
     )
 
 
+# Global exception handler — catches unhandled 500 errors and returns JSON instead of plain 500
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Catch unhandled exceptions and return proper JSON.
+    Let FastAPI's built-in handler deal with HTTPExceptions so proper
+    status codes (401, 404, 409, etc.) are preserved."""
+    if isinstance(exc, FastAPIHTTPException):
+        raise exc
+    error_msg = str(exc) if str(exc) else "An unexpected error occurred"
+    tb = traceback.format_exc()
+    print(f"[UNHANDLED ERROR] {error_msg}\n{tb}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": error_msg, "error_type": type(exc).__name__},
+    )
+
+
 # Global rate limiter middleware
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
@@ -199,3 +217,16 @@ async def root():
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "version": "1.0.0"}
+
+
+@app.post("/admin/init-db")
+async def manual_init_db():
+    """Manually trigger database initialization (create tables + seed data)."""
+    try:
+        await init_db()
+        return {"message": "Database initialized successfully"}
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Database initialization failed: {str(e)}"},
+        )
