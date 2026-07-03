@@ -1,7 +1,7 @@
 """Wallet and points ledger endpoints."""
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import select, func
+from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError
@@ -28,13 +28,16 @@ async def get_wallet(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get current wallet state: balance, lifetime points, tier."""
+    """Get current wallet state: balance, lifetime points, tier, streak, and health."""
+    from datetime import datetime, timezone, timedelta
+    from sqlalchemy import Date, cast
+
     result = await db.execute(select(User).where(User.id == current_user["id"]))
     user = result.scalar_one_or_none()
     if not user:
         raise NotFoundError("User not found")
 
-    # Calculate lifetime points
+    # Calculate lifetime points (total CREDIT)
     credit_result = await db.execute(
         select(func.coalesce(func.sum(PointsLedger.points), 0)).where(
             PointsLedger.user_id == user.id,
@@ -43,17 +46,114 @@ async def get_wallet(
     )
     lifetime = credit_result.scalar() or 0
 
+    # ── Streak calculation ──
+    # A streak is counted as consecutive days with credit transactions
+    # We look at the last 30 days of CREDIT entries, group by date, and count consecutive
+    now = datetime.now(timezone.utc)
+    thirty_days_ago = now - timedelta(days=30)
+
+    streak_entries = await db.execute(
+        select(
+            cast(PointsLedger.created_at, Date).label("entry_date"),
+            func.count(PointsLedger.id).label("entry_count"),
+        ).where(
+            and_(
+                PointsLedger.user_id == user.id,
+                PointsLedger.type == "CREDIT",
+                PointsLedger.created_at >= thirty_days_ago,
+            )
+        ).group_by(
+            cast(PointsLedger.created_at, Date)
+        ).order_by(
+            cast(PointsLedger.created_at, Date).desc()
+        )
+    )
+    active_dates = set(row[0] for row in streak_entries.all())
+
+    # Count consecutive days going back from today
+    streak_count = 0
+    check_date = now.date()
+    max_streak_days = 60
+    for _ in range(max_streak_days):
+        if check_date in active_dates:
+            streak_count += 1
+            check_date -= timedelta(days=1)
+        else:
+            break
+
+    # ── Monthly earnings aggregation ──
+    from sqlalchemy import extract
+    monthly_result = await db.execute(
+        select(
+            extract("year", PointsLedger.created_at).label("yr"),
+            extract("month", PointsLedger.created_at).label("mo"),
+            func.coalesce(func.sum(PointsLedger.points), 0).label("total"),
+        ).where(
+            and_(
+                PointsLedger.user_id == user.id,
+                PointsLedger.type == "CREDIT",
+                PointsLedger.created_at >= (now - timedelta(days=180)),
+            )
+        ).group_by(
+            extract("year", PointsLedger.created_at),
+            extract("month", PointsLedger.created_at),
+        ).order_by(
+            extract("year", PointsLedger.created_at),
+            extract("month", PointsLedger.created_at),
+        )
+    )
+    monthly_earnings = []
+    month_names = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for row in monthly_result.all():
+        month_name = month_names[int(row.mo)] if 1 <= int(row.mo) <= 12 else str(row.mo)
+        monthly_earnings.append({
+            "month": month_name,
+            "earned": row.total,
+            "redeemed": 0,
+        })
+
+    # ── Points health breakdown ──
+    now_date = now.date()
+    # Count expiring soon (within 30 days) and expired
+    expiring_result = await db.execute(
+        select(
+            func.coalesce(func.sum(PointsLedger.points), 0).label("total"),
+        ).where(
+            and_(
+                PointsLedger.user_id == user.id,
+                PointsLedger.expiry_date.isnot(None),
+                PointsLedger.is_expired == False,
+                PointsLedger.expiry_date <= (now_date + timedelta(days=30)),
+                PointsLedger.expiry_date > now_date,
+            )
+        )
+    )
+    expiring_soon = expiring_result.scalar() or 0
+
+    expired_result = await db.execute(
+        select(
+            func.coalesce(func.sum(PointsLedger.points), 0).label("total"),
+        ).where(
+            and_(
+                PointsLedger.user_id == user.id,
+                PointsLedger.is_expired == True,
+            )
+        )
+    )
+    expired_total = expired_result.scalar() or 0
+
     return {
         "points_balance": user.points_balance,
         "lifetime_points": lifetime,
         "tier": _get_tier(lifetime),
-        "monthly_earnings": [],  # TODO: implement monthly aggregation
+        "streak_count": streak_count,
+        "monthly_earnings": monthly_earnings,
         "health": {
             "active": user.points_balance,
             "pending": 0,
-            "expiring_soon": 0,
-            "expired": 0,
-            "total": user.points_balance,
+            "expiring_soon": expiring_soon,
+            "expired": expired_total,
+            "total": user.points_balance + expiring_soon + expired_total,
         },
     }
 

@@ -123,6 +123,89 @@ async def list_products(
     }
 
 
+
+@router.get("/offers")
+async def list_active_offers(
+    db: AsyncSession = Depends(get_db),
+):
+    """List all active offers/deals. Each offer includes the related product info."""
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(Offer).where(
+            and_(
+                Offer.status == "ACTIVE",
+                Offer.start_datetime <= now,
+                Offer.end_datetime >= now,
+            )
+        ).order_by(Offer.created_at.desc())
+    )
+    offers = result.scalars().all()
+
+    items = []
+    for offer in offers:
+        product = await db.get(Product, offer.product_id)
+        if not product or product.status != "ACTIVE":
+            continue
+        items.append({
+            "id": str(offer.id),
+            "offer_name": offer.offer_name,
+            "discount_type": offer.discount_type,
+            "discount_value": offer.discount_value,
+            "original_price": offer.original_price,
+            "effective_price": max(offer.original_price - offer.discount_value, 0) if offer.discount_type == "POINTS_REDUCTION" else offer.original_price,
+            "start_datetime": offer.start_datetime.isoformat() if offer.start_datetime else None,
+            "end_datetime": offer.end_datetime.isoformat() if offer.end_datetime else None,
+            "status": offer.status,
+            "product": {
+                "id": str(product.id),
+                "name": product.name,
+                "description": product.description,
+                "emoji": product.emoji,
+                "points_price": product.points_price,
+                "category_name": product.category.name if product.category else None,
+            },
+        })
+
+    return {
+        "items": items,
+        "total": len(items),
+    }
+
+
+@router.get("/offers/featured")
+async def list_featured_offers(
+    db: AsyncSession = Depends(get_db),
+):
+    """Return up to 4 featured/active offers for the home screen banner."""
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(Offer).where(
+            and_(
+                Offer.status == "ACTIVE",
+                Offer.start_datetime <= now,
+                Offer.end_datetime >= now,
+            )
+        ).order_by(Offer.created_at.desc()).limit(4)
+    )
+    offers = result.scalars().all()
+
+    items = []
+    for offer in offers:
+        product = await db.get(Product, offer.product_id)
+        if not product or product.status != "ACTIVE":
+            continue
+        items.append({
+            "id": str(offer.id),
+            "title": offer.offer_name,
+            "subtitle": f"{offer.discount_value} pts off • {product.name}" if offer.discount_type == "POINTS_REDUCTION" else offer.offer_name,
+            "emoji": product.emoji or "🎉",
+            "valid_until": offer.end_datetime.strftime("%Y-%m-%d") if offer.end_datetime else None,
+            "product_id": str(product.id),
+        })
+
+    return {"items": items, "total": len(items)}
+
+
 @router.get("/products/{product_id}")
 async def get_product(
     product_id: str,

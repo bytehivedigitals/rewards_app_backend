@@ -14,7 +14,7 @@ class PointsLedger(Base, TimestampMixin):
 
     __table_args__ = (
         Index("idx_ledger_user_id", "user_id"),
-        Index("idx_ledger_expiry", "expiry_date", postgresql_where=(PointsLedger.is_expired == False) if False else None),
+        Index("idx_ledger_expiry", "expiry_date", postgresql_where=lambda: "is_expired = false"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
