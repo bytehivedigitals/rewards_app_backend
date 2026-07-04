@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import date, datetime
-from sqlalchemy import String, Integer, Numeric, Text, Date, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import String, Integer, Numeric, Text, Date, DateTime, ForeignKey, UniqueConstraint, Index
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -32,7 +32,7 @@ class Bill(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)
     rejection_reason: Mapped[str] = mapped_column(Text, nullable=True)
     reviewed_by_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("admins.id"), nullable=True)
-    reviewed_at: Mapped[datetime] = mapped_column(nullable=True)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     points_credited: Mapped[int] = mapped_column(Integer, nullable=True)
 
     # Relationships

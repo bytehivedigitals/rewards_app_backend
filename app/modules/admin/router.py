@@ -1,5 +1,6 @@
 """Admin endpoints — full administrative control panel with audit logging."""
 
+import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy import select, func
@@ -28,6 +29,13 @@ from app.modules.admin.schemas import (
 )
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
+
+
+def _serialize_for_audit(val: dict) -> dict:
+    """Convert any UUID objects to strings for JSONB column serialization."""
+    if isinstance(val, dict):
+        return {k: str(v) if isinstance(v, uuid.UUID) else v for k, v in val.items()}
+    return val
 
 
 # ── Dashboard ────────────────────────────────────────────────────────
@@ -613,7 +621,8 @@ async def admin_update_product(
     await log_admin_action(
         db=db, actor_id=current_user["id"], action=AuditActions.PRODUCT_UPDATED,
         target_type="products", target_id=product.id,
-        old_value=old_data, new_value=update_data,
+        old_value=_serialize_for_audit(old_data),
+        new_value=_serialize_for_audit(update_data),
     )
 
     return {"id": str(product.id), "message": "Product updated"}
@@ -984,7 +993,7 @@ async def admin_reply_ticket(
 
     message = SupportTicketMessage(
         ticket_id=ticket.id, sender_type="ADMIN",
-        sender_id=current_user["id"], message=req.get("message", ""),
+        sender_id=str(current_user["id"]), message=req.get("message", ""),
     )
     db.add(message)
     ticket.status = "IN_PROGRESS"

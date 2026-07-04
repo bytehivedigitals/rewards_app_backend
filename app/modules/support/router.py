@@ -138,7 +138,7 @@ async def send_message(
     message = SupportTicketMessage(
         ticket_id=ticket.id,
         sender_type="USER",
-        sender_id=current_user["id"],
+        sender_id=str(current_user["id"]),
         message=req.message,
     )
     db.add(message)
