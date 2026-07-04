@@ -139,10 +139,19 @@ async def seed_demo_data():
                 return list(cats.values())[0].id  # fallback to first
 
             # ── 1. Seed Demo User ──
+            # Look up by email first, then by phone as fallback
             user_result = await session.execute(
                 select(User).where(User.email == "john@example.com").limit(1)
             )
             user = user_result.scalar_one_or_none()
+
+            if not user:
+                # Check by phone in case a previous run created the user with a different email
+                user_phone = await session.execute(
+                    select(User).where(User.phone == "+919876543210").limit(1)
+                )
+                user = user_phone.scalar_one_or_none()
+
             if not user:
                 user = User(
                     full_name="John Doe",
@@ -155,6 +164,7 @@ async def seed_demo_data():
                     state="Karnataka",
                     pincode="560038",
                     points_balance=1250,
+                    password_hash=hash_password("Demo@123"),
                     status="ACTIVE",
                     referral_code="JOHN123",
                 )
@@ -162,8 +172,20 @@ async def seed_demo_data():
                 await session.flush()
                 print(f"✅ Seeded demo user: {user.full_name} (balance: {user.points_balance})")
             else:
-                print(f"ℹ️  User {user.email} already exists, updating balance")
+                print(f"ℹ️  User {user.email or user.phone} exists, updating details")
+                user.email = "john@example.com"
+                user.full_name = "John Doe"
+                user.phone = "+919876543210"
+                user.business_name = "JD Constructions"
+                user.address_line1 = "123 Main Street"
+                user.address_line2 = "Indiranagar"
+                user.city = "Bangalore"
+                user.state = "Karnataka"
+                user.pincode = "560038"
                 user.points_balance = 1250
+                user.password_hash = hash_password("Demo@123")
+                user.status = "ACTIVE"
+                user.referral_code = "JOHN123"
 
             # ── 2. Seed Products ──
             products_data = [
@@ -233,10 +255,8 @@ async def seed_demo_data():
                     )
                     session.add(offer)
 
-            print(f"✅ Seeded {len(offers_data)} active offers")
-
-            # ── 4. Seed Points Ledger Entries (for wallet & streak) ──
-            # Create entries on different dates to test streak counting
+            print(f"✅ Seeded {len(offers_data)} active offers")                # ── 4. Seed Points Ledger Entries (for wallet & streak) ──
+            # Note: Redemption debit entries are created in step 5 alongside the Redemption records
             today = now.date()
             ledger_entries = [
                 # (days_ago, points, type, reason) — days_ago=0 means today
@@ -247,7 +267,6 @@ async def seed_demo_data():
                 (4, 200, "CREDIT", "Sign-up Welcome Bonus"),
                 (5, 320, "CREDIT", "Purchase at Electronics Hub"),
                 (8, 200, "CREDIT", "Birthday Bonus"),
-                (9, 500, "DEBIT", "Redeemed: Wireless Headphones"),
                 (14, 50, "DEBIT", "Points Expired — Q1 Bonus"),
             ]
 
@@ -279,7 +298,72 @@ async def seed_demo_data():
             else:
                 print(f"ℹ️  Ledger entries already exist for user")
 
-            # ── 5. Seed Notifications ──
+            # ── 5. Seed Redemption Orders (so My Orders API returns data) ──
+            from app.models.redemption import Redemption
+
+            delivery_addr = {
+                "name": "John Doe",
+                "street": "123 Main Street",
+                "area": "Indiranagar",
+                "city": "Bangalore",
+                "state": "Karnataka",
+                "pincode": "560038",
+                "phone": "+91 98765 43210",
+            }
+
+            redemptions_data = [
+                # (product_name, quantity, points_used, status, tracking, courier, days_ago, est_delivery_days)
+                ("Wireless Headphones", 1, 500, "DELIVERED", "TRK20260618001", "Delhivery", 2, 2),
+                ("Premium Coffee Mug", 1, 200, "DELIVERED", "TRK20260616002", "Blue Dart", 4, 2),
+                ("Smart Watch", 1, 1200, "OUT_FOR_DELIVERY", "TRK20260617003", "Delhivery", 3, 4),
+                ("Running Shoes", 1, 800, "PROCESSING", None, None, 1, 4),
+                ("Backpack", 1, 600, "DELIVERED", "TRK20260614005", "Ecom Express", 6, 2),
+            ]
+
+            existing_redemptions = await session.execute(
+                select(sa_func.count(Redemption.id)).where(Redemption.user_id == user.id)
+            )
+            if existing_redemptions.scalar() == 0:
+                for prod_name, qty, pts, status, tracking, courier, days_ago, est_days in redemptions_data:
+                    product = seeded_products.get(prod_name)
+                    if not product:
+                        continue
+                    created_at = datetime.combine(today - timedelta(days=days_ago), datetime.min.time(), tzinfo=timezone.utc)
+                    estimated = (today - timedelta(days=days_ago) + timedelta(days=est_days)).isoformat()
+                    redemption = Redemption(
+                        user_id=user.id,
+                        product_id=product.id,
+                        quantity=qty,
+                        points_used=pts,
+                        status=status,
+                        tracking_number=tracking,
+                        courier_name=courier,
+                        delivery_address=delivery_addr,
+                        estimated_delivery=estimated,
+                        created_at=created_at,
+                        updated_at=created_at,
+                    )
+                    session.add(redemption)
+                    await session.flush()
+
+                    # Also add a ledger entry for the redemption debit
+                    ledger_entry = PointsLedger(
+                        user_id=user.id,
+                        redemption_id=redemption.id,
+                        points=pts,
+                        type="DEBIT",
+                        reason=f"Redeemed: {product.name}",
+                        created_at=created_at,
+                        updated_at=created_at,
+                        expiry_date=today + timedelta(days=180),
+                    )
+                    session.add(ledger_entry)
+
+                print(f"✅ Seeded {len(redemptions_data)} redemption orders")
+            else:
+                print(f"ℹ️  Redemptions already exist for user")
+
+            # ── 6. Seed Notifications ──
             notifications_data = [
                 ("Points Earned 🎉", "You earned 250 pts from your purchase at Store A!", "points_earned", 0),
                 ("Order Shipped 📦", "Your Smart Watch has shipped! Tracking: TRK20260617003", "order_update", 1),
@@ -316,6 +400,7 @@ async def seed_demo_data():
                 "user": user.full_name,
                 "products": len(products_data),
                 "offers": len(offers_data),
+                "redemptions": len(redemptions_data),
                 "ledger_entries": len(ledger_entries),
                 "notifications": len(notifications_data),
             }

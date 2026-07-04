@@ -35,7 +35,7 @@ class Product(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)
     created_by_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("admins.id"), nullable=False)
 
-    category = relationship("ProductCategory", back_populates="products")
+    category = relationship("ProductCategory", back_populates="products", lazy="selectin")
     created_by = relationship("Admin", backref="created_products")
     images = relationship("ProductImage", back_populates="product", cascade="all, delete-orphan", lazy="selectin")
     offers = relationship("Offer", back_populates="product", cascade="all, delete-orphan", lazy="selectin")
@@ -71,5 +71,5 @@ class Offer(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)
     created_by_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("admins.id"), nullable=False)
 
-    product = relationship("Product", back_populates="offers")
+    product = relationship("Product", back_populates="offers", lazy="selectin")
     created_by = relationship("Admin", backref="created_offers")

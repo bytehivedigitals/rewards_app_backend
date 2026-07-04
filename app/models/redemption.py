@@ -26,5 +26,5 @@ class Redemption(Base, TimestampMixin):
     estimated_delivery: Mapped[str] = mapped_column(String(20), nullable=True)
 
     user = relationship("User", back_populates="redemptions")
-    product = relationship("Product", backref="redemptions")
+    product = relationship("Product", backref="redemptions", lazy="selectin")
     updated_by = relationship("Admin", backref="updated_redemptions")
