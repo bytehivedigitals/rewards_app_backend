@@ -84,3 +84,22 @@ class CreateAdminRequest(BaseModel):
     email: str
     password: str
     role: str = "SUPPORT_STAFF"
+
+
+class BulkImportResult(BaseModel):
+    """Result summary for bulk user import."""
+    total_rows: int
+    created: int
+    updated: int
+    skipped: int
+    errors: list[dict]
+    imported_users: list[dict]
+
+
+class ImportedUserInfo(BaseModel):
+    email: str | None = None
+    full_name: str
+    phone: str | None = None
+    points_balance: int
+    status: str  # "created" | "updated" | "skipped"
+    temp_password: str | None = None

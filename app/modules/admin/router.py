@@ -1,5 +1,6 @@
 """Admin endpoints — full administrative control panel with audit logging."""
 
+import os
 import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
@@ -416,6 +417,270 @@ async def admin_adjust_points(
     return {
         "message": f"Points adjusted by {req.points}",
         "new_balance": user.points_balance,
+    }
+
+
+# ── Bulk User Import ───────────────────────────────────────────────
+
+ALLOWED_UPLOAD_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}
+
+
+def _parse_import_file(file: UploadFile) -> list[dict]:
+    """Parse an uploaded file (xlsx, xls, csv, tsv) into a list of dicts."""
+    import pandas as pd
+    from io import BytesIO
+
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}",
+        )
+
+    content = file.file.read()
+    file.file.seek(0)
+
+    try:
+        if ext == ".csv":
+            df = pd.read_csv(BytesIO(content), dtype=str, keep_default_na=False)
+        elif ext == ".tsv":
+            df = pd.read_csv(BytesIO(content), sep="\t", dtype=str, keep_default_na=False)
+        elif ext == ".xls":
+            df = pd.read_excel(BytesIO(content), engine="xlrd", dtype=str, keep_default_na=False)
+        else:  # .xlsx
+            df = pd.read_excel(BytesIO(content), engine="openpyxl", dtype=str, keep_default_na=False)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse file: {str(e)}")
+
+    # Normalise column names: lowercase, strip, replace spaces/special chars with underscores
+    df.columns = [
+        col.strip().lower()
+        .replace(" ", "_").replace("-", "_").replace(".", "_")
+        .replace("(", "").replace(")", "")
+        for col in df.columns
+    ]
+
+    # Map common column name variants to canonical names
+    column_map = {}
+    for col in df.columns:
+        if col in ("email", "e_mail", "mail", "email_address", "email_id"):
+            column_map[col] = "email"
+        elif col in ("phone", "mobile", "contact", "phone_number", "mobile_number", "contact_number", "telephone"):
+            column_map[col] = "phone"
+        elif col in ("name", "full_name", "fullname", "customer_name", "client_name", "user_name", "username"):
+            column_map[col] = "full_name"
+        elif col in ("points", "points_balance", "balance", "point", "loyalty_points", "reward_points", "total_points"):
+            column_map[col] = "points_balance"
+        elif col in ("business", "business_name", "company", "company_name", "organization"):
+            column_map[col] = "business_name"
+        elif col in ("city", "town"):
+            column_map[col] = "city"
+        elif col in ("state", "province", "region"):
+            column_map[col] = "state"
+        elif col in ("pincode", "pin", "zip", "zipcode", "postal_code"):
+            column_map[col] = "pincode"
+
+    df.rename(columns=column_map, inplace=True)
+
+    # Keep only recognised columns
+    recognised = {"email", "phone", "full_name", "points_balance", "business_name", "city", "state", "pincode"}
+    for col in list(df.columns):
+        if col not in recognised:
+            df.drop(columns=[col], inplace=True)
+
+    if df.empty:
+        raise HTTPException(status_code=400, detail="File contains no data rows")
+
+    records = df.to_dict(orient="records")
+    # Strip whitespace from all string values
+    for row in records:
+        for k, v in row.items():
+            if isinstance(v, str):
+                row[k] = v.strip()
+    return records
+
+
+def _generate_temp_password() -> str:
+    """Generate a random temporary password (12 chars, alphanumeric + special)."""
+    import secrets
+    import string
+    alphabet = string.ascii_letters + string.digits + "!@#$%&*"
+    return "".join(secrets.choice(alphabet) for _ in range(12))
+
+
+@router.post("/users/bulk-import", response_model=dict)
+async def admin_bulk_import_users(
+    file: UploadFile = File(...),
+    current_user=Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Import users from an uploaded file (xlsx, xls, csv, tsv).
+
+    Expected columns (case-insensitive, various name variants accepted):
+      - email (required if phone missing) — used for login
+      - phone (required if email missing) — unique identifier
+      - full_name / name (required)
+      - points_balance / points (optional, default 0)
+      - business_name / company (optional)
+      - city, state, pincode (optional)
+
+    New users are created with a temporary password.
+    Existing users (matched by email or phone) get their points updated.
+    A points ledger entry is created for each balance set/adjustment.
+    """
+    from app.core.security import hash_password
+    from app.modules.admin.schemas import BulkImportResult
+
+    records = _parse_import_file(file)
+
+    created = 0
+    updated = 0
+    skipped = 0
+    errors: list[dict] = []
+    imported_users: list[dict] = []
+
+    for i, row in enumerate(records):
+        row_num = i + 2  # 1-indexed + header row
+        try:
+            email = row.get("email") or None
+            phone = row.get("phone") or None
+            full_name = row.get("full_name") or None
+            points_str = row.get("points_balance") or "0"
+            business_name = row.get("business_name") or None
+            city = row.get("city") or None
+            state = row.get("state") or None
+            pincode = row.get("pincode") or None
+
+            # Validate required fields
+            if not full_name:
+                errors.append({"row": row_num, "error": "Missing required field: full_name"})
+                skipped += 1
+                continue
+
+            if not email and not phone:
+                errors.append({"row": row_num, "error": "At least one of email or phone is required"})
+                skipped += 1
+                continue
+
+            # Parse points
+            try:
+                points = int(float(points_str.replace(",", "").replace("₹", "").replace("$", "")))
+            except (ValueError, AttributeError):
+                points = 0
+
+            # Look up existing user by email or phone
+            existing_user = None
+            if email:
+                result = await db.execute(select(User).where(User.email == email))
+                existing_user = result.scalar_one_or_none()
+            if not existing_user and phone:
+                result = await db.execute(select(User).where(User.phone == phone))
+                existing_user = result.scalar_one_or_none()
+
+            if existing_user:
+                # Update existing user
+                old_balance = existing_user.points_balance
+                existing_user.full_name = full_name
+                existing_user.points_balance = points
+                if email:
+                    existing_user.email = email
+                if phone:
+                    existing_user.phone = phone
+                if business_name:
+                    existing_user.business_name = business_name
+                if city:
+                    existing_user.city = city
+                if state:
+                    existing_user.state = state
+                if pincode:
+                    existing_user.pincode = pincode
+
+                # Create ledger entry for the adjustment
+                diff = points - old_balance
+                if diff != 0:
+                    ledger = PointsLedger(
+                        user_id=existing_user.id,
+                        points=abs(diff),
+                        type="CREDIT" if diff > 0 else "DEBIT",
+                        reason=f"Bulk import adjustment — {file.filename}",
+                    )
+                    db.add(ledger)
+
+                imported_users.append({
+                    "email": existing_user.email,
+                    "full_name": existing_user.full_name,
+                    "phone": existing_user.phone,
+                    "points_balance": existing_user.points_balance,
+                    "status": "updated",
+                    "temp_password": None,
+                })
+                updated += 1
+            else:
+                # Create new user
+                temp_password = _generate_temp_password()
+                password_hash = hash_password(temp_password)
+
+                new_user = User(
+                    full_name=full_name,
+                    email=email,
+                    phone=phone or f"i-{uuid.uuid4().hex[:12]}",
+                    business_name=business_name,
+                    city=city,
+                    state=state,
+                    pincode=pincode,
+                    points_balance=points,
+                    password_hash=password_hash,
+                    status="ACTIVE",
+                )
+                db.add(new_user)
+                await db.flush()
+
+                # Create ledger entry for initial balance
+                if points > 0:
+                    ledger = PointsLedger(
+                        user_id=new_user.id,
+                        points=points,
+                        type="CREDIT",
+                        reason=f"Initial balance — bulk import ({file.filename})",
+                    )
+                    db.add(ledger)
+
+                imported_users.append({
+                    "email": new_user.email,
+                    "full_name": new_user.full_name,
+                    "phone": new_user.phone,
+                    "points_balance": new_user.points_balance,
+                    "status": "created",
+                    "temp_password": temp_password,
+                })
+                created += 1
+
+        except Exception as e:
+            errors.append({"row": row_num, "error": str(e)})
+            skipped += 1
+
+    # Audit log
+    await log_admin_action(
+        db=db,
+        actor_id=current_user["id"],
+        action=AuditActions.BULK_USER_IMPORT,
+        new_value=_serialize_for_audit({
+            "filename": file.filename,
+            "total_rows": len(records),
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "errors": len(errors),
+        }),
+    )
+
+    return {
+        "total_rows": len(records),
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+        "imported_users": imported_users,
     }
 
 
