@@ -818,19 +818,33 @@ async def admin_list_products(
     result = await db.execute(query.offset(offset).limit(limit))
     products = result.scalars().all()
 
+    items = []
+    for p in products:
+        # Get the primary image URL (or first image if no primary set)
+        image_url = None
+        img_query = select(ProductImage).where(
+            ProductImage.product_id == p.id
+        ).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order.asc()).limit(1)
+        img_result = await db.execute(img_query)
+        img = img_result.scalar_one_or_none()
+        if img:
+            image_url = img.image_url
+
+        items.append({
+            "id": str(p.id),
+            "name": p.name,
+            "category_id": str(p.category_id),
+            "points_price": p.points_price,
+            "mrp": float(p.mrp) if p.mrp else None,
+            "description": p.description,
+            "stock": p.stock,
+            "status": p.status,
+            "image_url": image_url,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        })
+
     return {
-        "items": [
-            {
-                "id": str(p.id),
-                "name": p.name,
-                "category_id": str(p.category_id),
-                "points_price": p.points_price,
-                "stock": p.stock,
-                "status": p.status,
-                "created_at": p.created_at.isoformat() if p.created_at else None,
-            }
-            for p in products
-        ],
+        "items": items,
         "total": total,
         "page": page,
         "limit": limit,

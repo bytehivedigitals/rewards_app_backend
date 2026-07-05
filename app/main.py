@@ -436,13 +436,19 @@ app = FastAPI(
 
 # CORS — allow origins from settings
 origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()]
+# CORS — allow origins from settings
+# Note: When allow_origins=["*"], we cannot use allow_credentials=True
+# (CORS spec violation). JWT is sent via Authorization header, not cookies,
+# so credentials are not needed.
+origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()]
 if "*" in origins:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["*"],
     )
 else:
     app.add_middleware(
@@ -451,6 +457,7 @@ else:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["*"],
     )
 
 
