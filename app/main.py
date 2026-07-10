@@ -483,22 +483,17 @@ async def global_exception_handler(request: Request, exc: Exception):
     error_msg = str(exc) if str(exc) else "An unexpected error occurred"
     tb = traceback.format_exc()
     print(f"[UNHANDLED ERROR] {error_msg}\n{tb}")
-    # Determine the allowed origin from the request or fall back to configured origins
+    # Add CORS headers manually — CORSMiddleware doesn't always add them to 500 responses
+    # Per CORS spec, Access-Control-Allow-Credentials: true cannot be used with origin *
     origin = request.headers.get("origin", "")
-    allowed_origins = settings.CORS_ORIGINS.split(",")
-    # Reflect the requesting origin if it's in the allowed list OR if wildcard is allowed
-    if origin and ("*" in settings.CORS_ORIGINS or origin in [o.strip() for o in allowed_origins]):
-        cors_origin = origin
-    else:
-        cors_origin = "*" if "*" in settings.CORS_ORIGINS else allowed_origins[0].strip() if allowed_origins else "*"
+    cors_origin = origin if origin else "*"
+    cors_creds = "false" if cors_origin == "*" else "true"
     return JSONResponse(
         status_code=500,
         content={"detail": error_msg, "error_type": type(exc).__name__},
         headers={
             "Access-Control-Allow-Origin": cors_origin,
-            "Access-Control-Allow-Credentials": "true",
-            "Access-Control-Allow-Methods": "*",
-            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Credentials": cors_creds,
         },
     )
 
