@@ -26,7 +26,7 @@ from app.modules.admin.schemas import (
     ApproveBillRequest, RejectBillRequest, AdjustPointsRequest, BanUserRequest,
     CreateProductRequest, UpdateProductRequest, CreateCategoryRequest,
     CreateOfferRequest, UpdateRedemptionStatusRequest, CreatePointsRuleRequest,
-    BroadcastNotificationRequest, CreateAdminRequest,
+    BroadcastNotificationRequest, CreateAdminRequest, CreateUserRequest,
 )
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -417,6 +417,86 @@ async def admin_adjust_points(
     return {
         "message": f"Points adjusted by {req.points}",
         "new_balance": user.points_balance,
+    }
+
+
+@router.post("/users", response_model=dict)
+async def admin_create_user(
+    req: CreateUserRequest,
+    current_user=Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admin creates a single contractor user with password and optional initial points.
+
+    The user can use the provided password to log in to the app.
+    If initial points (points_balance) are provided, a ledger entry is created
+    and the points are reflected in the user's wallet immediately.
+    """
+    # Check if phone already exists
+    existing = await db.execute(select(User).where(User.phone == req.phone))
+    if existing.scalar_one_or_none():
+        raise DuplicateError("Phone number already registered")
+
+    # Check if email already exists
+    if req.email:
+        existing_email = await db.execute(select(User).where(User.email == req.email))
+        if existing_email.scalar_one_or_none():
+            raise DuplicateError("Email already registered")
+
+    # Generate unique referral code
+    referral_code = f"REF{uuid.uuid4().hex[:8].upper()}"
+
+    # Create the user
+    user = User(
+        full_name=req.full_name,
+        email=req.email,
+        phone=req.phone,
+        business_name=req.business_name,
+        password_hash=hash_password(req.password),
+        points_balance=req.points_balance,
+        referral_code=referral_code,
+        status="ACTIVE",
+    )
+    db.add(user)
+    await db.flush()
+
+    # Create ledger entry for initial points if any
+    reason = req.points_reason or "Initial points — admin created"
+    if req.points_balance > 0:
+        ledger = PointsLedger(
+            user_id=user.id,
+            points=req.points_balance,
+            type="CREDIT",
+            reason=reason,
+        )
+        db.add(ledger)
+
+    # Audit log
+    await log_admin_action(
+        db=db,
+        actor_id=current_user["id"],
+        action=AuditActions.USER_CREATED,
+        target_type="users",
+        target_id=user.id,
+        new_value={
+            "full_name": user.full_name,
+            "email": user.email,
+            "phone": user.phone,
+            "points_balance": user.points_balance,
+            "created_by": "admin",
+        },
+    )
+
+    return {
+        "message": "User created successfully",
+        "user": {
+            "id": str(user.id),
+            "full_name": user.full_name,
+            "email": user.email,
+            "phone": user.phone,
+            "points_balance": user.points_balance,
+            "status": user.status,
+        },
     }
 
 

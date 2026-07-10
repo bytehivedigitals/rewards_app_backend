@@ -1,6 +1,6 @@
 """Pydantic schemas for admin operations."""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 
@@ -94,6 +94,17 @@ class BulkImportResult(BaseModel):
     skipped: int
     errors: list[dict]
     imported_users: list[dict]
+
+
+class CreateUserRequest(BaseModel):
+    """Request schema for admin to create a single contractor user."""
+    full_name: str
+    email: str | None = None
+    phone: str
+    password: str = Field(..., min_length=6)
+    points_balance: int = 0
+    points_reason: str | None = None
+    business_name: str | None = None
 
 
 class ImportedUserInfo(BaseModel):
