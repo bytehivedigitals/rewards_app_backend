@@ -418,6 +418,15 @@ async def lifespan(app: FastAPI):
     """Application lifespan: initialize DB on startup, cleanup on shutdown."""
     setup_logging(debug=settings.DEBUG)
     await init_db()
+
+    # Log Cloudinary status
+    from app.utils.storage import _is_cloudinary_configured
+    if _is_cloudinary_configured():
+        print(f"☁️  Cloudinary configured — images will upload to cloud")
+    else:
+        print(f"⚠️  Cloudinary NOT configured — image uploads will fail on Vercel!")
+        print(f"   Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET")
+
     print(f"✅ {settings.APP_NAME} backend is ready!")
     print(f"📝 API Docs: http://localhost:8000/docs")
     print(f"🔑 Default Admin: {settings.DEFAULT_ADMIN_EMAIL} / {settings.DEFAULT_ADMIN_PASSWORD}")

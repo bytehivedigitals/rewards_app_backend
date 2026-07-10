@@ -81,11 +81,30 @@ async def _upload_to_cloudinary(file: UploadFile, subdirectory: str) -> str:
     return result["secure_url"]
 
 
+def _readable_env_status() -> str:
+    """Return readable status of Cloudinary env vars for debugging."""
+    parts = []
+    if settings.CLOUDINARY_CLOUD_NAME:
+        parts.append(f"cloud_name={settings.CLOUDINARY_CLOUD_NAME}")
+    else:
+        parts.append("cloud_name=MISSING")
+    if settings.CLOUDINARY_API_KEY:
+        parts.append(f"api_key={settings.CLOUDINARY_API_KEY[:4]}...")
+    else:
+        parts.append("api_key=MISSING")
+    if settings.CLOUDINARY_API_SECRET:
+        parts.append("api_secret=SET")
+    else:
+        parts.append("api_secret=MISSING")
+    return ", ".join(parts)
+
+
 async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
     """Save an uploaded file and return the URL.
 
     If Cloudinary is configured, uploads to Cloudinary and returns the
-    full HTTPS URL. Otherwise, saves to local disk and returns a relative path.
+    full HTTPS URL. Otherwise, tries local disk (for local dev).
+    If local disk is read-only (Vercel), raises a clear error.
     """
     validate_file(file)
 
@@ -93,18 +112,29 @@ async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
         _init_cloudinary()
         return await _upload_to_cloudinary(file, subdirectory)
 
-    # Fall back to local storage
-    ext = get_extension(file.content_type)
-    filename = f"{uuid.uuid4().hex}{ext}"
+    # Fall back to local storage for local development
+    try:
+        ext = get_extension(file.content_type)
+        filename = f"{uuid.uuid4().hex}{ext}"
 
-    upload_path = Path(settings.UPLOAD_DIR) / subdirectory
-    upload_path.mkdir(parents=True, exist_ok=True)
+        upload_path = Path(settings.UPLOAD_DIR) / subdirectory
+        upload_path.mkdir(parents=True, exist_ok=True)
 
-    file_path = upload_path / filename
-    content = await file.read()
-    file_path.write_bytes(content)
+        file_path = upload_path / filename
+        content = await file.read()
+        file_path.write_bytes(content)
 
-    return f"/{subdirectory}/{filename}"
+        return f"/{subdirectory}/{filename}"
+    except OSError as e:
+        raise RuntimeError(
+            f"Cannot save file locally ({e}). "
+            f"Cloudinary is not configured. "
+            f"Status: {_readable_env_status()}. "
+            "Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and "
+            "CLOUDINARY_API_SECRET in your environment variables "
+            "(Vercel dashboard → Project Settings → Environment Variables) "
+            "and redeploy."
+        ) from e
 
 
 async def delete_file(file_url: str) -> bool:
