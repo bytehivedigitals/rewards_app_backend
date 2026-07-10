@@ -89,7 +89,7 @@ def _readable_env_status() -> str:
     else:
         parts.append("cloud_name=MISSING")
     if settings.CLOUDINARY_API_KEY:
-        parts.append(f"api_key={settings.CLOUDINARY_API_KEY[:4]}...")
+        parts.append("api_key=PRESENT")
     else:
         parts.append("api_key=MISSING")
     if settings.CLOUDINARY_API_SECRET:
