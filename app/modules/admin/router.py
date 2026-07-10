@@ -1182,11 +1182,15 @@ async def admin_list_redemptions(
             "id": str(r.id),
             "user_id": str(r.user_id),
             "user_name": user.full_name if user else None,
+            "user_phone": user.phone if user else None,
             "product_id": str(r.product_id),
             "product_name": product.name if product else None,
             "quantity": r.quantity,
             "points_used": r.points_used,
             "status": r.status,
+            "delivery_address": r.delivery_address,
+            "tracking_number": r.tracking_number,
+            "courier_name": r.courier_name,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         })
 
