@@ -1020,7 +1020,6 @@ async def admin_upload_product_image(
     if not product:
         raise NotFoundError("Product not found")
 
-    validate_file(file)
     image_url = await save_upload(file, subdirectory="products")
 
     # If this is the primary image, unset other primaries

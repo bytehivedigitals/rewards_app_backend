@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     DEFAULT_ADMIN_EMAIL: str = "admin@upahaar.app"
     DEFAULT_ADMIN_PASSWORD: str = "Admin@123456"
 
+    # Cloudinary (for image uploads)
+    CLOUDINARY_CLOUD_NAME: str = ""
+    CLOUDINARY_API_KEY: str = ""
+    CLOUDINARY_API_SECRET: str = ""
+
     model_config = {"env_file": ".env", "case_sensitive": True}
 
 

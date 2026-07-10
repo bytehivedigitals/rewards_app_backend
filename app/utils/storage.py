@@ -1,12 +1,13 @@
-"""File storage utility — handles local uploads and S3 integration.
+"""File storage utility — handles local uploads and Cloudinary integration.
 
 In development, files are stored locally in the UPLOAD_DIR.
-In production, replace with AWS S3 or similar cloud storage.
+In production (Vercel serverless), files are uploaded to Cloudinary.
+Cloudinary is used when CLOUDINARY_CLOUD_NAME is configured in .env.
 """
 
 import os
 import uuid
-import shutil
+import io
 from pathlib import Path
 from typing import Optional
 from fastapi import UploadFile
@@ -16,10 +17,18 @@ from app.config import settings
 ALLOWED_MIME_TYPES = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
+    "image/webp": ".webp",
     "application/pdf": ".pdf",
 }
 
 MAX_FILE_SIZE = settings.MAX_UPLOAD_SIZE  # 10MB
+
+
+def _is_cloudinary_configured() -> bool:
+    """Check if Cloudinary credentials are present."""
+    return bool(settings.CLOUDINARY_CLOUD_NAME
+                and settings.CLOUDINARY_API_KEY
+                and settings.CLOUDINARY_API_SECRET)
 
 
 def validate_file(file: UploadFile) -> None:
@@ -42,14 +51,49 @@ def get_extension(content_type: str) -> str:
     return ALLOWED_MIME_TYPES.get(content_type, ".bin")
 
 
-async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
-    """Save an uploaded file and return the URL path.
+def _init_cloudinary() -> None:
+    """Configure the Cloudinary SDK with settings from .env."""
+    import cloudinary
+    cloudinary.config(
+        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+        api_key=settings.CLOUDINARY_API_KEY,
+        api_secret=settings.CLOUDINARY_API_SECRET,
+        secure=True,
+    )
 
-    Returns a relative URL path that can be served or stored.
-    In production, this would upload to S3 and return a signed URL.
+
+async def _upload_to_cloudinary(file: UploadFile, subdirectory: str) -> str:
+    """Upload a file to Cloudinary and return the full URL."""
+    import cloudinary.uploader
+
+    # Determine the public ID (filename without extension) including folder
+    ext = get_extension(file.content_type)
+    public_id = f"{subdirectory}/{uuid.uuid4().hex}"
+
+    # Read file content and upload synchronously (cloudinary isn't async-native)
+    content = await file.read()
+    result = cloudinary.uploader.upload(
+        content,
+        public_id=public_id,
+        resource_type="image",
+        overwrite=True,
+    )
+    return result["secure_url"]
+
+
+async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
+    """Save an uploaded file and return the URL.
+
+    If Cloudinary is configured, uploads to Cloudinary and returns the
+    full HTTPS URL. Otherwise, saves to local disk and returns a relative path.
     """
     validate_file(file)
 
+    if _is_cloudinary_configured():
+        _init_cloudinary()
+        return await _upload_to_cloudinary(file, subdirectory)
+
+    # Fall back to local storage
     ext = get_extension(file.content_type)
     filename = f"{uuid.uuid4().hex}{ext}"
 
@@ -64,7 +108,28 @@ async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
 
 
 async def delete_file(file_url: str) -> bool:
-    """Delete a file by its URL path."""
+    """Delete a file by its URL.
+
+    Supports both Cloudinary URLs and local paths.
+    """
+    # Cloudinary URL
+    if file_url.startswith("http") and "cloudinary.com" in file_url:
+        if _is_cloudinary_configured():
+            _init_cloudinary()
+            import cloudinary.api
+            # Extract public_id from URL: .../image/upload/v123/{public_id}.jpg
+            try:
+                parts = file_url.split("/upload/")
+                if len(parts) == 2:
+                    public_id = parts[1].split("/", 1)[1] if "/" in parts[1] else parts[1]
+                    public_id = public_id.rsplit(".", 1)[0]  # remove extension
+                    cloudinary.api.delete_resources([public_id])
+                    return True
+            except Exception:
+                pass
+        return False
+
+    # Local file
     file_path = Path(settings.UPLOAD_DIR) / file_url.lstrip("/")
     if file_path.exists():
         file_path.unlink()
@@ -73,8 +138,9 @@ async def delete_file(file_url: str) -> bool:
 
 
 def get_signed_url(file_url: str, expiry_seconds: int = 900) -> str:
-    """Get a signed URL for a file (placeholder — implement with S3 in production).
+    """Get a signed URL for a file.
 
+    For Cloudinary URLs, returns the URL as-is (Cloudinary handles access).
     For local development, returns the direct path.
     """
     return file_url
