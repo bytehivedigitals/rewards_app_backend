@@ -19,8 +19,8 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     API_PREFIX: str = "/api/v1"
 
-    # CORS
-    CORS_ORIGINS: str = "*"
+    # CORS — frontend origins that can access the API (comma-separated)
+    CORS_ORIGINS: str = "https://upharadmin-web.vercel.app,http://localhost:5173,http://localhost:3000"
 
     # File Upload
     UPLOAD_DIR: str = "./uploads"
