@@ -17,6 +17,14 @@ from app.modules.redemptions.schemas import CreateRedemptionRequest
 router = APIRouter(prefix="/redemptions", tags=["Redemptions"])
 
 
+def get_product_image_url(product: Product) -> str | None:
+    """Extract the primary (or first) image URL from a product's images."""
+    if product.images:
+        primary = next((img for img in product.images if img.is_primary), None)
+        return primary.image_url if primary else product.images[0].image_url
+    return None
+
+
 @router.post("/")
 async def create_redemption(
     req: CreateRedemptionRequest,
@@ -80,6 +88,7 @@ async def create_redemption(
         "product_id": str(product.id),
         "product_name": product.name,
         "product_emoji": product.emoji,
+        "product_image_url": get_product_image_url(product),
         "quantity": req.quantity,
         "points_used": total_points,
         "status": redemption.status,
@@ -119,6 +128,7 @@ async def list_my_redemptions(
             "product_id": str(r.product_id),
             "product_name": product.name if product else None,
             "product_emoji": product.emoji if product else None,
+            "product_image_url": get_product_image_url(product) if product else None,
             "quantity": r.quantity,
             "points_used": r.points_used,
             "status": r.status,
@@ -158,6 +168,7 @@ async def get_redemption_detail(
         "product_id": str(r.product_id),
         "product_name": product.name if product else None,
         "product_emoji": product.emoji if product else None,
+        "product_image_url": get_product_image_url(product) if product else None,
         "quantity": r.quantity,
         "points_used": r.points_used,
         "status": r.status,

@@ -17,7 +17,7 @@ from app.models.user import User
 from app.models.admin import Admin
 from app.models.bill import Bill
 from app.models.points_ledger import PointsLedger
-from app.models.product import Product, ProductCategory, Offer, ProductImage
+from app.models.product import Product, ProductCategory, ProductImage, Offer
 from app.models.redemption import Redemption
 from app.models.support_ticket import SupportTicket, SupportTicketMessage
 from app.models.extra import PointsRule, AuditLog, Notification
@@ -1155,6 +1155,14 @@ async def admin_delete_offer(
 
 # ── Redemption Management ───────────────────────────────────────────
 
+def _get_product_image_url(product: Product | None) -> str | None:
+    """Extract the primary (or first) image URL from a product's images."""
+    if product and product.images:
+        primary = next((img for img in product.images if img.is_primary), None)
+        return primary.image_url if primary else product.images[0].image_url
+    return None
+
+
 @router.get("/redemptions")
 async def admin_list_redemptions(
     status: str = None,
@@ -1185,6 +1193,8 @@ async def admin_list_redemptions(
             "user_phone": user.phone if user else None,
             "product_id": str(r.product_id),
             "product_name": product.name if product else None,
+            "product_emoji": product.emoji if product else None,
+            "product_image_url": _get_product_image_url(product),
             "quantity": r.quantity,
             "points_used": r.points_used,
             "status": r.status,
@@ -1216,6 +1226,8 @@ async def admin_get_redemption(
         "user_phone": user.phone if user else None,
         "product_id": str(r.product_id),
         "product_name": product.name if product else None,
+        "product_emoji": product.emoji if product else None,
+        "product_image_url": _get_product_image_url(product),
         "points_used": r.points_used,
         "status": r.status,
         "tracking_number": r.tracking_number,
