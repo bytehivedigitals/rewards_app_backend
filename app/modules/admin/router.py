@@ -1061,10 +1061,12 @@ async def admin_list_offers(
     """List all offers."""
     result = await db.execute(select(Offer).order_by(Offer.created_at.desc()))
     offers = result.scalars().all()
-    return [
-        {
+    items = []
+    for o in offers:
+        items.append({
             "id": str(o.id),
             "product_id": str(o.product_id),
+            "product_name": o.product.name if o.product else None,
             "offer_name": o.offer_name,
             "discount_type": o.discount_type,
             "discount_value": o.discount_value,
@@ -1072,9 +1074,8 @@ async def admin_list_offers(
             "end_datetime": o.end_datetime.isoformat() if o.end_datetime else None,
             "status": o.status,
             "image_url": o.image_url,
-        }
-        for o in offers
-    ]
+        })
+    return items
 
 
 @router.post("/offers")
