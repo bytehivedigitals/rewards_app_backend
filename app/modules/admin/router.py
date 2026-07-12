@@ -3,9 +3,12 @@
 import os
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
 
 from app.core.exceptions import NotFoundError, DuplicateError
 from app.core.permissions import require_admin, require_super_admin
@@ -1068,6 +1071,7 @@ async def admin_list_offers(
             "start_datetime": o.start_datetime.isoformat() if o.start_datetime else None,
             "end_datetime": o.end_datetime.isoformat() if o.end_datetime else None,
             "status": o.status,
+            "image_url": o.image_url,
         }
         for o in offers
     ]
@@ -1131,6 +1135,38 @@ async def admin_update_offer(
     )
 
     return {"message": "Offer updated"}
+
+
+@router.post("/offers/{offer_id}/image")
+async def admin_upload_offer_image(
+    offer_id: str,
+    file: UploadFile = File(...),
+    current_user=Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload an image for an offer."""
+    offer = await db.get(Offer, offer_id)
+    if not offer:
+        raise NotFoundError("Offer not found")
+
+    image_url = await save_upload(file, subdirectory="offers")
+
+    # Delete old image file if it exists and is a local upload
+    if offer.image_url and not offer.image_url.startswith("http"):
+        old_path = Path(settings.UPLOAD_DIR) / offer.image_url.lstrip("/")
+        if old_path.exists():
+            old_path.unlink()
+
+    offer.image_url = image_url
+    await db.flush()
+
+    await log_admin_action(
+        db=db, actor_id=current_user["id"], action=AuditActions.OFFER_UPDATED,
+        target_type="offers", target_id=offer.id,
+        new_value={"image_url": image_url},
+    )
+
+    return {"id": str(offer.id), "image_url": image_url, "message": "Offer image uploaded"}
 
 
 @router.delete("/offers/{offer_id}")
