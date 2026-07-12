@@ -52,6 +52,11 @@ async def upload_bill(
     db: AsyncSession = Depends(get_db),
 ):
     """Upload a new bill."""
+    # Verify the user exists in the database before inserting the bill
+    user_result = await db.execute(select(User).where(User.id == current_user["id"]))
+    if not user_result.scalar_one_or_none():
+        raise NotFoundError("User account not found. Please contact support.")
+
     normalized = normalize_invoice(req.invoice_number)
 
     # Check duplicate
