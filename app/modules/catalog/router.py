@@ -201,6 +201,7 @@ async def list_featured_offers(
             "emoji": product.emoji or "🎉",
             "valid_until": offer.end_datetime.strftime("%Y-%m-%d") if offer.end_datetime else None,
             "product_id": str(product.id),
+            "image_url": offer.image_url,
         })
 
     return {"items": items, "total": len(items)}
