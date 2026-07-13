@@ -29,6 +29,7 @@ def _product_to_dict(product: Product) -> dict:
                 "discount_type": offer.discount_type,
                 "discount_value": offer.discount_value,
                 "end_datetime": offer.end_datetime.isoformat() if offer.end_datetime else None,
+                "image_url": offer.image_url,
             }
             break
 
@@ -156,6 +157,7 @@ async def list_active_offers(
             "start_datetime": offer.start_datetime.isoformat() if offer.start_datetime else None,
             "end_datetime": offer.end_datetime.isoformat() if offer.end_datetime else None,
             "status": offer.status,
+            "image_url": offer.image_url,
             "product": {
                 "id": str(product.id),
                 "name": product.name,
