@@ -3,18 +3,12 @@
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from app.config import settings
 
-# Disable prepared statement cache for pgbouncer/NileDB compatibility
-# NileDB uses pgbouncer which doesn't support prepared statements in transaction mode
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
     pool_size=5,
     max_overflow=10,
     pool_pre_ping=True,
-    connect_args={
-        "prepared_statement_cache_size": 0,
-        "statement_cache_size": 0,
-    },
 )
 
 async_session_factory = async_sessionmaker(

@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import date, datetime
-from sqlalchemy import String, Integer, Text, Boolean, Date, ForeignKey, Index
+from sqlalchemy import String, Integer, Text, Boolean, Date, ForeignKey, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -14,7 +14,7 @@ class PointsLedger(Base, TimestampMixin):
 
     __table_args__ = (
         Index("idx_ledger_user_id", "user_id"),
-        Index("idx_ledger_expiry", "expiry_date", postgresql_where=lambda: "is_expired = false"),
+        Index("idx_ledger_expiry", "expiry_date", postgresql_where=text("is_expired = false")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
