@@ -5,11 +5,9 @@ In production (Vercel serverless), files are uploaded to Cloudinary.
 Cloudinary is used when CLOUDINARY_CLOUD_NAME is configured in .env.
 """
 
-import os
 import uuid
 import io
 from pathlib import Path
-from typing import Optional
 from fastapi import UploadFile
 
 from app.config import settings
@@ -21,7 +19,26 @@ ALLOWED_MIME_TYPES = {
     "application/pdf": ".pdf",
 }
 
-MAX_FILE_SIZE = settings.MAX_UPLOAD_SIZE  # 10MB
+MAX_FILE_SIZE = settings.MAX_UPLOAD_SIZE  # default 10 MB
+
+# ── Cloudinary lazy-init ──────────────────────────────────────────────
+_cloudinary_configured = False
+
+def _ensure_cloudinary():
+    global _cloudinary_configured
+    if _cloudinary_configured:
+        return True
+    if not (settings.CLOUDINARY_CLOUD_NAME and settings.CLOUDINARY_API_KEY and settings.CLOUDINARY_API_SECRET):
+        return False
+    import cloudinary
+    cloudinary.config(
+        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+        api_key=settings.CLOUDINARY_API_KEY,
+        api_secret=settings.CLOUDINARY_API_SECRET,
+        secure=True,
+    )
+    _cloudinary_configured = True
+    return True
 
 
 def _is_cloudinary_configured() -> bool:
@@ -31,86 +48,57 @@ def _is_cloudinary_configured() -> bool:
                 and settings.CLOUDINARY_API_SECRET)
 
 
-def validate_file(file: UploadFile) -> None:
-    """Validate file type and size."""
+def get_extension(content_type: str) -> str:
+    """Get file extension based on mime type."""
+    return ALLOWED_MIME_TYPES.get(content_type, "")
+
+
+def _readable_env_status() -> str:
+    """Return status of Cloudinary configuration."""
+    missing = []
+    if not settings.CLOUDINARY_CLOUD_NAME: missing.append("CLOUDINARY_CLOUD_NAME")
+    if not settings.CLOUDINARY_API_KEY: missing.append("CLOUDINARY_API_KEY")
+    if not settings.CLOUDINARY_API_SECRET: missing.append("CLOUDINARY_API_SECRET")
+    if missing:
+        return f"Missing config: {', '.join(missing)}"
+    return "Cloudinary configured"
+
+
+def _init_cloudinary():
+    """Ensure Cloudinary config is loaded."""
+    _ensure_cloudinary()
+
+
+async def save_upload(file: UploadFile, subdirectory: str) -> str:
+    """Validate and save an uploaded file (to Cloudinary in prod, locally in dev)."""
     if file.content_type not in ALLOWED_MIME_TYPES:
         raise ValueError(
             f"Invalid file type: {file.content_type}. "
             f"Allowed: {', '.join(ALLOWED_MIME_TYPES.keys())}"
         )
 
-    # Check file size by reading first chunk
-    chunk = file.file.read(MAX_FILE_SIZE + 1)
-    if len(chunk) > MAX_FILE_SIZE:
-        raise ValueError(f"File too large. Max size: {MAX_FILE_SIZE // (1024*1024)}MB")
-    file.file.seek(0)
-
-
-def get_extension(content_type: str) -> str:
-    """Get file extension from MIME type."""
-    return ALLOWED_MIME_TYPES.get(content_type, ".bin")
-
-
-def _init_cloudinary() -> None:
-    """Configure the Cloudinary SDK with settings from .env."""
-    import cloudinary
-    cloudinary.config(
-        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
-        api_key=settings.CLOUDINARY_API_KEY,
-        api_secret=settings.CLOUDINARY_API_SECRET,
-        secure=True,
-    )
-
-
-async def _upload_to_cloudinary(file: UploadFile, subdirectory: str) -> str:
-    """Upload a file to Cloudinary and return the full URL."""
-    import cloudinary.uploader
-
-    # Determine the public ID (filename without extension) including folder
-    ext = get_extension(file.content_type)
-    public_id = f"{subdirectory}/{uuid.uuid4().hex}"
-
-    # Read file content and upload synchronously (cloudinary isn't async-native)
+    # ── Read file bytes ONCE (async) ──
     content = await file.read()
-    result = cloudinary.uploader.upload(
-        content,
-        public_id=public_id,
-        resource_type="image",
-        overwrite=True,
-    )
-    return result["secure_url"]
 
+    if len(content) == 0:
+        raise ValueError("Uploaded file is empty.")
 
-def _readable_env_status() -> str:
-    """Return readable status of Cloudinary env vars for debugging."""
-    parts = []
-    if settings.CLOUDINARY_CLOUD_NAME:
-        parts.append(f"cloud_name={settings.CLOUDINARY_CLOUD_NAME}")
-    else:
-        parts.append("cloud_name=MISSING")
-    if settings.CLOUDINARY_API_KEY:
-        parts.append("api_key=PRESENT")
-    else:
-        parts.append("api_key=MISSING")
-    if settings.CLOUDINARY_API_SECRET:
-        parts.append("api_secret=SET")
-    else:
-        parts.append("api_secret=MISSING")
-    return ", ".join(parts)
+    if len(content) > MAX_FILE_SIZE:
+        raise ValueError(f"File too large. Max size: {MAX_FILE_SIZE // (1024 * 1024)} MB")
 
-
-async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
-    """Save an uploaded file and return the URL.
-
-    If Cloudinary is configured, uploads to Cloudinary and returns the
-    full HTTPS URL. Otherwise, tries local disk (for local dev).
-    If local disk is read-only (Vercel), raises a clear error.
-    """
-    validate_file(file)
-
-    if _is_cloudinary_configured():
-        _init_cloudinary()
-        return await _upload_to_cloudinary(file, subdirectory)
+    # ── Upload to Cloudinary if credentials are available ──
+    if _ensure_cloudinary():
+        import cloudinary.uploader
+        folder = f"upahaar/{subdirectory}"
+        public_id = f"{folder}/{uuid.uuid4().hex}"
+        result = cloudinary.uploader.upload(
+            io.BytesIO(content),
+            public_id=public_id,
+            resource_type="image",
+            overwrite=True,
+            format=get_extension(file.content_type).lstrip("."),
+        )
+        return result["secure_url"]
 
     # Fall back to local storage for local development
     try:
@@ -121,7 +109,6 @@ async def save_upload(file: UploadFile, subdirectory: str = "uploads") -> str:
         upload_path.mkdir(parents=True, exist_ok=True)
 
         file_path = upload_path / filename
-        content = await file.read()
         file_path.write_bytes(content)
 
         return f"/{subdirectory}/{filename}"

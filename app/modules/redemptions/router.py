@@ -83,6 +83,18 @@ async def create_redemption(
     )
     db.add(ledger)
 
+    await db.flush()
+
+    # 🔔 New order → buzz every admin device with sound
+    from app.utils.push import notify_admins
+    await notify_admins(
+        db,
+        title="New redemption order",
+        body=f"{product.name} x{req.quantity} — {total_points} pts",
+        notif_type="admin_order",
+        data={"redemption_id": str(redemption.id)},
+    )
+
     return {
         "id": str(redemption.id),
         "product_id": str(product.id),

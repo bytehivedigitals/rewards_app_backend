@@ -34,6 +34,16 @@ async def create_ticket(
     db.add(ticket)
     await db.flush()
 
+    # 🔔 Real-time audible push to all admin devices
+    from app.utils.push import notify_admins
+    await notify_admins(
+        db,
+        title="New support ticket",
+        body=f"{req.subject} — {req.category}",
+        notif_type="admin_ticket",
+        data={"ticket_id": str(ticket.id)},
+    )
+
     return {
         "id": str(ticket.id),
         "status": ticket.status,
@@ -145,5 +155,18 @@ async def send_message(
 
     if ticket.status == "RESOLVED":
         ticket.status = "OPEN"
+
+    await db.flush()
+
+    # 🔔 User messaged → buzz every admin device with sound
+    from app.utils.push import notify_admins
+    preview = req.message[:120]
+    await notify_admins(
+        db,
+        title=f"New message: {ticket.subject}",
+        body=preview,
+        notif_type="admin_ticket",
+        data={"ticket_id": str(ticket.id)},
+    )
 
     return {"message": "Message sent"}

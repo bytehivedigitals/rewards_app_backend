@@ -29,3 +29,6 @@ cloudinary==1.41.0
 
 # Async support
 asyncio
+
+# Cloud Storage
+cloudinary==1.41.0

@@ -15,16 +15,21 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     # App
-    APP_NAME: str = "Upahaar Rewards"
+    APP_NAME: str = "Smart Klub"
     DEBUG: bool = True
     API_PREFIX: str = "/api/v1"
 
     # CORS — frontend origins that can access the API (comma-separated)
     CORS_ORIGINS: str = "https://upharadmin-web.vercel.app,http://localhost:5173,http://localhost:3000"
 
-    # File Upload
+    # File Upload (local fallback)
     UPLOAD_DIR: str = "./uploads"
     MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024  # 10MB
+
+    # Cloudinary (set these in Vercel env vars to enable cloud uploads)
+    CLOUDINARY_CLOUD_NAME: Optional[str] = None
+    CLOUDINARY_API_KEY: Optional[str] = None
+    CLOUDINARY_API_SECRET: Optional[str] = None
 
     # Default Admin
     DEFAULT_ADMIN_EMAIL: str = "admin@upahaar.app"

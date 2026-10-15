@@ -12,6 +12,7 @@ class BillUploadRequest(BaseModel):
     category: Optional[str] = None
     file_url: str
     file_type: str = "image"
+    user_id: Optional[str] = None
 
 
 class BillResponse(BaseModel):

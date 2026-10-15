@@ -24,7 +24,7 @@ from app.models.product import Product, ProductCategory, ProductImage, Offer
 from app.models.redemption import Redemption
 from app.models.support_ticket import SupportTicket, SupportTicketMessage
 from app.models.extra import PointsRule, AuditLog, Notification
-from app.utils.storage import save_upload, validate_file
+from app.utils.storage import save_upload
 from app.modules.admin.schemas import (
     ApproveBillRequest, RejectBillRequest, AdjustPointsRequest, BanUserRequest,
     CreateProductRequest, UpdateProductRequest, CreateCategoryRequest,
@@ -40,6 +40,14 @@ def _serialize_for_audit(val: dict) -> dict:
     if isinstance(val, dict):
         return {k: str(v) if isinstance(v, uuid.UUID) else v for k, v in val.items()}
     return val
+
+
+def get_product_image_url(product) -> str:
+    """Helper to get the primary or first product image URL."""
+    if not product or not getattr(product, "images", None):
+        return None
+    primary = next((img for img in product.images if img.is_primary), product.images[0])
+    return primary.image_url
 
 
 # ── Dashboard ────────────────────────────────────────────────────────
@@ -210,6 +218,17 @@ async def admin_approve_bill(
         new_value={"status": "APPROVED", "points_credited": points},
     )
 
+    # 🔔 Bill approved → buzz the user with sound
+    from app.utils.push import notify_user
+    await notify_user(
+        db, bill.user_id,
+        title=f"+{points} points earned! ⭐",
+        body=f"Bill {bill.invoice_number} approved — {points} pts credited.",
+        notif_type="points_earned",
+        data={"bill_id": str(bill.id)},
+        reference_id=str(bill.id),
+    )
+
     return {
         "message": "Bill approved",
         "points_credited": points,
@@ -240,6 +259,17 @@ async def admin_reject_bill(
         db=db, actor_id=current_user["id"], action=AuditActions.BILL_REJECTED,
         target_type="bills", target_id=bill.id,
         old_value={"status": old_status}, new_value={"status": "REJECTED", "reason": req.rejection_reason},
+    )
+
+    # 🔔 Bill rejected → buzz the user with sound
+    from app.utils.push import notify_user
+    await notify_user(
+        db, bill.user_id,
+        title="Bill update",
+        body=f"Bill {bill.invoice_number} was rejected: {req.rejection_reason}",
+        notif_type="bill_update",
+        data={"bill_id": str(bill.id)},
+        reference_id=str(bill.id),
     )
 
     return {"message": "Bill rejected", "reason": req.rejection_reason}
@@ -919,6 +949,7 @@ async def admin_list_products(
             "category_id": str(p.category_id),
             "points_price": p.points_price,
             "mrp": float(p.mrp) if p.mrp else None,
+            "emoji": p.emoji,
             "description": p.description,
             "stock": p.stock,
             "status": p.status,
@@ -1316,6 +1347,22 @@ async def admin_update_redemption_status(
         old_value={"status": old_status}, new_value={"status": new_status},
     )
 
+    # 🔔 Status changed → buzz the user's device with sound
+    from app.utils.push import notify_user
+    _status_copy = {
+        "CONFIRMED": ("Order confirmed ✅", "Your order is confirmed and being packed."),
+        "SHIPPED": ("Order shipped 🚚", f"Your order is on its way{f' via {r.courier_name}' if r.courier_name else ''}{f' — tracking: {r.tracking_number}' if r.tracking_number else ''}."),
+        "DELIVERED": ("Order delivered 🎉", "Your order has been delivered. Enjoy!"),
+        "CANCELLED": ("Order cancelled", f"Your order was cancelled{f': {r.cancel_reason}' if r.cancel_reason else ''}. {r.points_used} pts refunded to your wallet."),
+    }
+    _title, _body = _status_copy.get(new_status, ("Order update", f"Your order status is now {new_status}."))
+    await notify_user(
+        db, r.user_id, title=_title, body=_body,
+        notif_type="order_update",
+        data={"redemption_id": str(r.id), "status": new_status},
+        reference_id=str(r.id),
+    )
+
     return {"message": f"Status updated to {req.status}"}
 
 
@@ -1408,6 +1455,19 @@ async def admin_reply_ticket(
     )
     db.add(message)
     ticket.status = "IN_PROGRESS"
+    await db.flush()
+
+    # 🔔 Admin replied → buzz the user's device with sound
+    from app.utils.push import notify_user
+    await notify_user(
+        db,
+        ticket.user_id,
+        title=f"Support reply: {ticket.subject}",
+        body=(req.get("message", "") or "")[:160],
+        notif_type="support_message",
+        data={"ticket_id": str(ticket.id)},
+        reference_id=str(ticket.id),
+    )
     return {"message": "Reply sent"}
 
 
@@ -1537,6 +1597,23 @@ async def admin_delete_points_rule(
 
 # ── Notifications ────────────────────────────────────────────────────
 
+@router.patch("/me/fcm-token")
+async def admin_update_fcm_token(
+    req: dict,
+    current_user=Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Register the admin device push token (for audible admin-side push)."""
+    admin = await db.get(Admin, current_user["id"])
+    if not admin:
+        raise NotFoundError("Admin not found")
+    token = (req.get("fcm_token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="fcm_token is required")
+    admin.fcm_token = token[:300]
+    return {"message": "Admin push token updated"}
+
+
 @router.post("/notifications/broadcast")
 async def admin_broadcast_notification(
     req: BroadcastNotificationRequest,
@@ -1559,12 +1636,27 @@ async def admin_broadcast_notification(
     if not user_ids:
         db.add(Notification(title=req.title, body=req.body, type=req.type, sent_at=now))
 
+    await db.flush()
+
+    # 🔔 Real push (audible) to every user device — not just inbox rows
+    from app.utils.push import send_push
+    pushed = 0
+    if user_ids:
+        token_rows = await db.execute(
+            select(User.fcm_token).where(User.id.in_(user_ids), User.fcm_token.is_not(None))
+        )
+        tokens = [t for t in token_rows.scalars().all() if t]
+        pushed = await send_push(
+            tokens, req.title, req.body,
+            {"type": req.type or "special_offer"},
+        )
+
     await log_admin_action(
         db=db, actor_id=current_user["id"], action=AuditActions.NOTIFICATION_BROADCAST,
         new_value={"title": req.title, "type": req.type, "segment": req.segment, "recipients": len(user_ids)},
     )
 
-    return {"message": f"Notification sent to {len(user_ids)} users"}
+    return {"message": f"Notification sent to {len(user_ids)} users", "push_delivered": pushed}
 
 
 @router.get("/notifications/logs")

@@ -1,7 +1,7 @@
 """Bill upload, duplicate detection, and tracking endpoints."""
 
 import re
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, UploadFile, File
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +45,15 @@ async def check_invoice_duplicate(
     return DuplicateCheckResponse(is_duplicate=False)
 
 
+@router.post("/upload-image")
+async def upload_bill_image(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
+    """Upload a bill receipt image and get its URL."""
+    from app.utils.storage import save_upload
+    image_url = await save_upload(file, subdirectory="bills")
+    return {"image_url": image_url}
 @router.post("/upload")
 async def upload_bill(
     req: BillUploadRequest,
@@ -69,8 +78,21 @@ async def upload_bill(
     from datetime import date
     purchase_date = date.fromisoformat(req.purchase_date)
 
+    user_id = current_user["id"]
+    if current_user.get("role") in ("ADMIN", "SUPER_ADMIN", "MANAGER") and req.user_id:
+        try:
+            import uuid
+            user_id = uuid.UUID(req.user_id)
+            # Verify user exists
+            user_exists = await db.execute(select(User).where(User.id == user_id))
+            if not user_exists.scalar_one_or_none():
+                raise NotFoundError("Contractor user not found")
+        except ValueError:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=400, detail="Invalid user_id format")
+
     bill = Bill(
-        user_id=current_user["id"],
+        user_id=user_id,
         invoice_number=req.invoice_number,
         invoice_number_normalized=normalized,
         purchase_amount=req.purchase_amount,
@@ -83,6 +105,16 @@ async def upload_bill(
     )
     db.add(bill)
     await db.flush()
+
+    # 🔔 New bill → buzz every admin device with sound
+    from app.utils.push import notify_admins
+    await notify_admins(
+        db,
+        title="New bill uploaded",
+        body=f"Invoice {req.invoice_number} — ₹{req.purchase_amount}",
+        notif_type="admin_bill",
+        data={"bill_id": str(bill.id)},
+    )
 
     return {
         "id": str(bill.id),
