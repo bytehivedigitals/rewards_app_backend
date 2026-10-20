@@ -1,10 +1,14 @@
 """Authentication endpoints — register, login, logout, OTP, refresh with token revocation."""
 
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import email as email_service
+from app.core import notify as notify_service
+
+from app.config import settings
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -101,7 +105,9 @@ def _check_rate_limit(identifier: str) -> None:
 # ── Register ─────────────────────────────────────────────────────────
 
 @router.post("/register", response_model=TokenResponse)
-async def register(req: RegisterRequest, request: Request, db: AsyncSession = Depends(get_db)):
+async def register(req: RegisterRequest, request: Request,
+                   background_tasks: BackgroundTasks,
+                   db: AsyncSession = Depends(get_db)):
     """Register a new contractor account."""
     _check_rate_limit(f"register:{request.client.host if request.client else 'unknown'}")
 
@@ -143,6 +149,33 @@ async def register(req: RegisterRequest, request: Request, db: AsyncSession = De
         user_agent=request.headers.get("user-agent"),
     )
 
+    # Welcome notification — in-app + email + push (push will queue once the
+    # app registers an FCM token)
+    subject, html = email_service.welcome_email(user.full_name, user.referral_code)
+    await notify_service.notify_user(
+        db, background_tasks, user,
+        title=f"Welcome to {settings.APP_NAME}! 🎉",
+        body=f"Hi {user.full_name}, welcome aboard! Upload your first bill to start earning points.",
+        ntype="WELCOME",
+        email_subject=subject,
+        email_html=html,
+    )
+    # Admin alert — new signup
+    await notify_service.notify_admin_email(
+        background_tasks,
+        subject=f"New signup — {user.full_name}",
+        html=email_service.render_email(
+            "New signup",
+            "New user registered 👋",
+            f"<p>A new contractor just joined {settings.APP_NAME}.</p>"
+            f"<p style=\"background:#f3f4f6;padding:16px;border-radius:8px;\">"
+            f"<strong>Name:</strong> {user.full_name}<br>"
+            f"<strong>Email:</strong> {user.email or '—'}<br>"
+            f"<strong>Phone:</strong> {user.phone}<br>"
+            f"<strong>Referral code:</strong> {user.referral_code}</p>",
+        ),
+    )
+
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token_str,
@@ -161,7 +194,9 @@ async def register(req: RegisterRequest, request: Request, db: AsyncSession = De
 # ── Login ────────────────────────────────────────────────────────────
 
 @router.post("/login", response_model=TokenResponse)
-async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+async def login(req: LoginRequest, request: Request,
+                background_tasks: BackgroundTasks,
+                db: AsyncSession = Depends(get_db)):
     """Login with email and password (for both contractors and admins)."""
     _check_rate_limit(f"login:{req.email}")
 
@@ -183,6 +218,17 @@ async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(
             db=db, user_id=str(user.id), token=refresh_token_str, role="CONTRACTOR",
             ip_address=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
+        )
+
+        # Welcome back — email + push + in-app
+        subject, html = email_service.welcome_back_email(user.full_name, user.points_balance)
+        await notify_service.notify_user(
+            db, background_tasks, user,
+            title=f"Welcome back, {user.full_name}! 👋",
+            body=f"You have {user.points_balance:,} points in your wallet. Keep uploading bills to earn more!",
+            ntype="WELCOME_BACK",
+            email_subject=subject,
+            email_html=html,
         )
 
         return TokenResponse(

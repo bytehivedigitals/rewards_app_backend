@@ -4,12 +4,14 @@ import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 
+from app.core import email as email_service
+from app.core import notify as notify_service
 from app.core.exceptions import NotFoundError, DuplicateError
 from app.core.permissions import require_admin, require_super_admin
 from app.core.security import hash_password
@@ -30,6 +32,7 @@ from app.modules.admin.schemas import (
     CreateProductRequest, UpdateProductRequest, CreateCategoryRequest,
     CreateOfferRequest, UpdateRedemptionStatusRequest, CreatePointsRuleRequest,
     BroadcastNotificationRequest, CreateAdminRequest, CreateUserRequest,
+    SendEmailRequest,
 )
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -170,6 +173,7 @@ def _calculate_points(amount: float) -> int:
 @router.patch("/bills/{bill_id}/approve")
 async def admin_approve_bill(
     bill_id: str,
+    background_tasks: BackgroundTasks,
     req: ApproveBillRequest = None,
     current_user=Depends(require_admin),
     db: AsyncSession = Depends(get_db),
@@ -218,16 +222,21 @@ async def admin_approve_bill(
         new_value={"status": "APPROVED", "points_credited": points},
     )
 
-    # 🔔 Bill approved → buzz the user with sound
-    from app.utils.push import notify_user
-    await notify_user(
-        db, bill.user_id,
-        title=f"+{points} points earned! ⭐",
-        body=f"Bill {bill.invoice_number} approved — {points} pts credited.",
-        notif_type="points_earned",
-        data={"bill_id": str(bill.id)},
-        reference_id=str(bill.id),
-    )
+    # Notify user — points credited (in-app + email + push)
+    if user and points > 0:
+        reason = f"Bill approved — {bill.invoice_number}"
+        subject, html = email_service.points_credited_email(
+            user.full_name, points, user.points_balance, reason,
+        )
+        await notify_service.notify_user(
+            db, background_tasks, user,
+            title=f"+{points} points credited 💰",
+            body=f"{points} points from bill {bill.invoice_number} have been added to your wallet. New balance: {user.points_balance:,} points.",
+            ntype="POINTS_CREDITED",
+            reference_id=str(bill.id),
+            email_subject=subject,
+            email_html=html,
+        )
 
     return {
         "message": "Bill approved",
@@ -420,6 +429,7 @@ async def admin_unban_user(
 async def admin_adjust_points(
     user_id: str,
     req: AdjustPointsRequest,
+    background_tasks: BackgroundTasks,
     current_user=Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -447,6 +457,20 @@ async def admin_adjust_points(
         old_value={"points_balance": old_balance}, new_value={"points_balance": user.points_balance, "adjustment": req.points, "reason": req.reason},
     )
 
+    # Notify user for credits (in-app + email + push)
+    if req.points > 0:
+        subject, html = email_service.points_credited_email(
+            user.full_name, req.points, user.points_balance, req.reason or "Manual adjustment",
+        )
+        await notify_service.notify_user(
+            db, background_tasks, user,
+            title=f"+{req.points} points credited 💰",
+            body=f"{req.points} points have been added to your wallet. New balance: {user.points_balance:,} points.",
+            ntype="POINTS_CREDITED",
+            email_subject=subject,
+            email_html=html,
+        )
+
     return {
         "message": f"Points adjusted by {req.points}",
         "new_balance": user.points_balance,
@@ -456,6 +480,7 @@ async def admin_adjust_points(
 @router.post("/users", response_model=dict)
 async def admin_create_user(
     req: CreateUserRequest,
+    background_tasks: BackgroundTasks,
     current_user=Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -519,6 +544,33 @@ async def admin_create_user(
             "created_by": "admin",
         },
     )
+
+    # Welcome notification — in-app + email
+    subject, html = email_service.welcome_email(user.full_name, user.referral_code)
+    await notify_service.notify_user(
+        db, background_tasks, user,
+        title=f"Welcome to {settings.APP_NAME}! 🎉",
+        body=f"Hi {user.full_name}, your account is ready. Start uploading bills to earn points!",
+        ntype="WELCOME",
+        email_subject=subject,
+        email_html=html,
+        push=False,  # fresh account has no FCM token yet
+    )
+
+    # Initial points credited notification
+    if req.points_balance > 0:
+        subject, html = email_service.points_credited_email(
+            user.full_name, req.points_balance, user.points_balance, reason,
+        )
+        await notify_service.notify_user(
+            db, background_tasks, user,
+            title=f"+{req.points_balance} points credited 💰",
+            body=f"{req.points_balance} welcome points have been added to your wallet.",
+            ntype="POINTS_CREDITED",
+            email_subject=subject,
+            email_html=html,
+            push=False,
+        )
 
     return {
         "message": "User created successfully",
@@ -1617,46 +1669,94 @@ async def admin_update_fcm_token(
 @router.post("/notifications/broadcast")
 async def admin_broadcast_notification(
     req: BroadcastNotificationRequest,
+    background_tasks: BackgroundTasks,
     current_user=Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Broadcast a push notification to all or segmented users."""
+    """Broadcast a notification to all users — in-app record + app push."""
     from datetime import datetime, timezone as tz
+    from app.core import push as push_service
 
     if req.segment == "all" or not req.segment:
-        result = await db.execute(select(User.id))
-        user_ids = result.scalars().all()
+        result = await db.execute(select(User.id, User.fcm_token))
+        rows = result.all()
     else:
-        user_ids = []
+        rows = []
 
     now = datetime.now(tz.utc)
-    for uid in user_ids:
+    push_count = 0
+    for uid, fcm_token in rows:
         db.add(Notification(recipient_id=uid, title=req.title, body=req.body, type=req.type, sent_at=now))
+        if fcm_token:
+            background_tasks.add_task(
+                push_service.send_push_async, fcm_token, req.title, req.body,
+                {"type": req.type},
+            )
+            push_count += 1
 
-    if not user_ids:
+    if not rows:
         db.add(Notification(title=req.title, body=req.body, type=req.type, sent_at=now))
-
-    await db.flush()
-
-    # 🔔 Real push (audible) to every user device — not just inbox rows
-    from app.utils.push import send_push
-    pushed = 0
-    if user_ids:
-        token_rows = await db.execute(
-            select(User.fcm_token).where(User.id.in_(user_ids), User.fcm_token.is_not(None))
-        )
-        tokens = [t for t in token_rows.scalars().all() if t]
-        pushed = await send_push(
-            tokens, req.title, req.body,
-            {"type": req.type or "special_offer"},
-        )
 
     await log_admin_action(
         db=db, actor_id=current_user["id"], action=AuditActions.NOTIFICATION_BROADCAST,
-        new_value={"title": req.title, "type": req.type, "segment": req.segment, "recipients": len(user_ids)},
+        new_value={"title": req.title, "type": req.type, "segment": req.segment,
+                   "recipients": len(rows), "pushed": push_count},
     )
 
-    return {"message": f"Notification sent to {len(user_ids)} users", "push_delivered": pushed}
+    return {"message": f"Notification sent to {len(rows)} users ({push_count} push devices)"}
+
+
+@router.post("/notifications/send-email")
+async def admin_send_email(
+    req: SendEmailRequest,
+    background_tasks: BackgroundTasks,
+    current_user=Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Compose and send an email (or push) from the admin panel.
+
+    Recipient precedence: to_user_id (registered user) > to > ADMIN_NOTIFY_EMAIL.
+    Plain-text bodies are wrapped in the branded email template.
+    """
+    from app.core import push as push_service
+
+    recipient_email = req.to
+    recipient_user = None
+
+    if req.to_user_id:
+        recipient_user = await db.get(User, req.to_user_id)
+        if not recipient_user:
+            raise NotFoundError("User not found")
+        recipient_email = recipient_user.email or recipient_email
+
+    if not recipient_email:
+        recipient_email = settings.ADMIN_NOTIFY_EMAIL
+
+    if req.body.strip().startswith("<"):
+        html = email_service.render_email(req.subject, req.subject, req.body)
+    else:
+        safe = req.body.replace("\n", "<br>")
+        html = email_service.render_email(req.subject, req.subject, f"<p>{safe}</p>")
+
+    background_tasks.add_task(
+        email_service.send_email_async, recipient_email, req.subject, html, req.body,
+    )
+
+    pushed = False
+    if req.send_push and recipient_user and recipient_user.fcm_token:
+        background_tasks.add_task(
+            push_service.send_push_async, recipient_user.fcm_token, req.subject, req.body,
+        )
+        pushed = True
+
+    await log_admin_action(
+        db=db, actor_id=current_user["id"], action=AuditActions.EMAIL_SENT,
+        target_type="users" if recipient_user else None,
+        target_id=recipient_user.id if recipient_user else None,
+        new_value={"subject": req.subject, "to": recipient_email, "pushed": pushed},
+    )
+
+    return {"message": f"Email queued for {recipient_email}", "to": recipient_email, "pushed": pushed}
 
 
 @router.get("/notifications/logs")

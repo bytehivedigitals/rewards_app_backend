@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""
 
+    # Email (SMTP — Gmail)
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 587
+    SMTP_USER: str = "aspectenterrprises2019@gmail.com"
+    SMTP_PASSWORD: str = ""  # Gmail App Password (16 chars, not the account password)
+    EMAIL_FROM: str = "aspectenterrprises2019@gmail.com"
+    EMAIL_FROM_NAME: str = "Upahaar Rewards"
+    ADMIN_NOTIFY_EMAIL: str = "aspectenterrprises2019@gmail.com"
+    EMAILS_ENABLED: bool = True
+
+    # Push notifications — Expo Push API (no credentials needed;
+    # the app registers ExponentPushToken[...] values)
+
     model_config = {"env_file": ".env", "case_sensitive": True}
 
 

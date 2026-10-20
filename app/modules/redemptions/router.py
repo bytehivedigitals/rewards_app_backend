@@ -1,10 +1,12 @@
 """Redemption endpoints — create, list, track orders."""
 
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import email as email_service
+from app.core import notify as notify_service
 from app.core.exceptions import NotFoundError, InsufficientPointsError, OutOfStockError
 from app.db.session import get_db
 from app.dependencies import get_current_user
@@ -28,6 +30,7 @@ def get_product_image_url(product: Product) -> str | None:
 @router.post("/")
 async def create_redemption(
     req: CreateRedemptionRequest,
+    background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -93,6 +96,37 @@ async def create_redemption(
         body=f"{product.name} x{req.quantity} — {total_points} pts",
         notif_type="admin_order",
         data={"redemption_id": str(redemption.id)},
+    )
+
+    # Notify user — in-app + email + push
+    subject, html = email_service.redemption_email(
+        user.full_name, product.name, req.quantity, total_points,
+        user.points_balance, estimated,
+    )
+    await notify_service.notify_user(
+        db, background_tasks, user,
+        title=f"Redemption confirmed — {product.name}",
+        body=f"Your order for {product.name} × {req.quantity} is confirmed. {total_points:,} points used. Estimated delivery: {estimated}.",
+        ntype="REDEMPTION",
+        reference_id=str(redemption.id),
+        email_subject=subject,
+        email_html=html,
+    )
+
+    # Admin alert — new redemption order
+    await notify_service.notify_admin_email(
+        background_tasks,
+        subject=f"Redemption order — {product.name} ({total_points:,} pts)",
+        html=email_service.render_email(
+            "Redemption order",
+            "New redemption placed 🎁",
+            f"<p>A contractor has placed a new redemption order.</p>"
+            f"<p style=\"background:#f3f4f6;padding:16px;border-radius:8px;\">"
+            f"<strong>User:</strong> {user.full_name} ({user.phone})<br>"
+            f"<strong>Product:</strong> {product.name} × {req.quantity}<br>"
+            f"<strong>Points used:</strong> {total_points:,}<br>"
+            f"<strong>Order ID:</strong> {redemption.id}</p>",
+        ),
     )
 
     return {
@@ -196,6 +230,7 @@ async def get_redemption_detail(
 @router.post("/{redemption_id}/cancel")
 async def cancel_redemption(
     redemption_id: str,
+    background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -216,6 +251,7 @@ async def cancel_redemption(
     # Refund points
     user_result = await db.execute(select(User).where(User.id == current_user["id"]))
     user = user_result.scalar_one_or_none()
+    product = await db.get(Product, r.product_id)
     if user:
         user.points_balance += r.points_used
 
@@ -228,9 +264,23 @@ async def cancel_redemption(
         )
         db.add(ledger)
 
-        # Restore stock
-        product = await db.get(Product, r.product_id)
-        if product:
-            product.stock += r.quantity
+        # Notify user of refund — in-app + email + push
+        product_name = product.name if product else "your order"
+        subject, html = email_service.redemption_cancelled_email(
+            user.full_name, product_name, r.points_used,
+        )
+        await notify_service.notify_user(
+            db, background_tasks, user,
+            title="Order cancelled — points refunded",
+            body=f"Your order for {product_name} was cancelled. {r.points_used:,} points have been refunded to your wallet.",
+            ntype="REDEMPTION_CANCELLED",
+            reference_id=str(r.id),
+            email_subject=subject,
+            email_html=html,
+        )
+
+    # Restore stock
+    if product:
+        product.stock += r.quantity
 
     return {"message": "Redemption cancelled", "points_refunded": r.points_used}

@@ -79,6 +79,15 @@ class BroadcastNotificationRequest(BaseModel):
     segment: Optional[str] = None  # all, specific
 
 
+class SendEmailRequest(BaseModel):
+    """Admin composes an email to send to one or more recipients."""
+    subject: str = Field(..., min_length=1, max_length=200)
+    body: str = Field(..., min_length=1)  # plain text / simple HTML
+    to: Optional[str] = None  # single email; defaults to ADMIN_NOTIFY_EMAIL
+    to_user_id: Optional[str] = None  # alternatively target a registered user
+    send_push: bool = False  # also deliver as an app push notification
+
+
 class CreateAdminRequest(BaseModel):
     name: str
     email: str
