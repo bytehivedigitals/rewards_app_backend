@@ -1,7 +1,9 @@
 """Catalog endpoints — categories, products, and offers."""
 
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -86,10 +88,10 @@ async def list_categories(db: AsyncSession = Depends(get_db)):
 
 @router.get("/products")
 async def list_products(
-    category_id: str = None,
-    search: str = None,
-    page: int = 1,
-    limit: int = 20,
+    category_id: UUID | None = Query(None),
+    search: str | None = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     """List products with optional filters."""

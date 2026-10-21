@@ -17,7 +17,7 @@ from app.core.security import (
     verify_password,
 )
 from app.core.exceptions import DuplicateError, NotFoundError, UnauthorizedError
-from app.core.rate_limiter import auth_limiter
+from app.core.rate_limiter import auth_limiter, get_client_ip
 from app.db.session import get_db
 from app.dependencies import get_current_user
 from app.models.user import User
@@ -109,7 +109,7 @@ async def register(req: RegisterRequest, request: Request,
                    background_tasks: BackgroundTasks,
                    db: AsyncSession = Depends(get_db)):
     """Register a new contractor account."""
-    _check_rate_limit(f"register:{request.client.host if request.client else 'unknown'}")
+    _check_rate_limit(f"register:{get_client_ip(request)}")
 
     # Check if phone already exists
     existing = await db.execute(select(User).where(User.phone == req.phone))
@@ -145,7 +145,7 @@ async def register(req: RegisterRequest, request: Request,
         user_id=str(user.id),
         token=refresh_token_str,
         role="CONTRACTOR",
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 
@@ -216,7 +216,7 @@ async def login(req: LoginRequest, request: Request,
 
         await _store_refresh_token(
             db=db, user_id=str(user.id), token=refresh_token_str, role="CONTRACTOR",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -253,7 +253,7 @@ async def login(req: LoginRequest, request: Request,
 
         await _store_refresh_token(
             db=db, user_id=str(admin.id), token=refresh_token_str, role=admin.role,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 

@@ -7,6 +7,16 @@ from typing import Optional
 class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://localhost:5432/upahaarapp"
+    DB_ECHO: bool = False
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 10
+    DB_POOL_RECYCLE: int = 300
+    DB_CONNECT_TIMEOUT: float = 10.0
+    DB_COMMAND_TIMEOUT: float = 30.0
+    DB_STATEMENT_CACHE_SIZE: int = 0
+    DB_INIT_TIMEOUT_SECONDS: int = 20
+    RUN_STARTUP_DB_INIT: bool = False
 
     # JWT
     SECRET_KEY: str = "change-me-in-production"
@@ -16,7 +26,7 @@ class Settings(BaseSettings):
 
     # App
     APP_NAME: str = "Smart Klub"
-    DEBUG: bool = True
+    DEBUG: bool = False
     API_PREFIX: str = "/api/v1"
 
     # CORS — frontend origins that can access the API (comma-separated)

@@ -1,16 +1,21 @@
 """FastAPI application entry point for the Upahaar Rewards Platform."""
 
+import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException as FastAPIHTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException as FastAPIHTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 import traceback
 
 from app.config import settings
+from app.core.permissions import require_super_admin
 from app.core.security import hash_password
 from app.core.logging import setup_logging
-from app.core.rate_limiter import api_limiter
+from app.core.rate_limiter import api_limiter, get_client_ip
 from app.db.base import Base
 from app.db.session import engine, async_session_factory
 
@@ -32,6 +37,13 @@ from app.modules.tasks.router import router as tasks_router
 
 import os
 
+logger = logging.getLogger("upahaar.startup")
+
+_READY_CACHE_SECONDS = 5.0
+_ready_checked_at = 0.0
+_ready_ok = False
+_ready_lock = asyncio.Lock()
+
 
 async def init_db():
     """Create all tables and seed default data."""
@@ -48,14 +60,23 @@ async def init_db():
                 select(Admin).where(Admin.email == settings.DEFAULT_ADMIN_EMAIL).limit(1)
             )
             if not result.scalars().first():
-                admin = Admin(
-                    name="System Admin",
-                    email=settings.DEFAULT_ADMIN_EMAIL,
-                    password_hash=hash_password(settings.DEFAULT_ADMIN_PASSWORD),
-                    role="SUPER_ADMIN",
-                    status="ACTIVE",
+                weak_password = (
+                    settings.DEFAULT_ADMIN_PASSWORD in {"", "Admin@123456"}
+                    or settings.DEFAULT_ADMIN_PASSWORD.startswith("change-")
                 )
-                session.add(admin)
+                if weak_password:
+                    logger.warning(
+                        "Skipping default admin seed: set a strong DEFAULT_ADMIN_PASSWORD first"
+                    )
+                else:
+                    admin = Admin(
+                        name="System Admin",
+                        email=settings.DEFAULT_ADMIN_EMAIL,
+                        password_hash=hash_password(settings.DEFAULT_ADMIN_PASSWORD),
+                        role="SUPER_ADMIN",
+                        status="ACTIVE",
+                    )
+                    session.add(admin)
 
             # Seed default product categories if empty
             from app.models.product import ProductCategory
@@ -415,9 +436,22 @@ async def seed_demo_data():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan: initialize DB on startup, cleanup on shutdown."""
+    """Application lifespan: optional DB bootstrap, cleanup on shutdown."""
     setup_logging(debug=settings.DEBUG)
-    await init_db()
+
+    if settings.RUN_STARTUP_DB_INIT:
+        try:
+            await asyncio.wait_for(
+                init_db(),
+                timeout=settings.DB_INIT_TIMEOUT_SECONDS,
+            )
+            logger.info("Database initialization completed")
+        except Exception:
+            logger.exception(
+                "Database initialization failed; API will start without seeding"
+            )
+    else:
+        logger.info("Startup DB initialization disabled (RUN_STARTUP_DB_INIT=false)")
 
     # Log Cloudinary status
     from app.utils.storage import _is_cloudinary_configured
@@ -429,7 +463,13 @@ async def lifespan(app: FastAPI):
 
     print(f"✅ {settings.APP_NAME} backend is ready!")
     print(f"📝 API Docs: http://localhost:8000/docs")
-    print(f"🔑 Default Admin: {settings.DEFAULT_ADMIN_EMAIL} / {settings.DEFAULT_ADMIN_PASSWORD}")
+    print(f"🔑 Default Admin: {settings.DEFAULT_ADMIN_EMAIL} (set DEFAULT_ADMIN_PASSWORD in env)")
+
+    if len(settings.SECRET_KEY) < 32 or settings.SECRET_KEY.startswith("change-"):
+        logger.warning("SECRET_KEY is missing or using an insecure default value")
+    if settings.DEFAULT_ADMIN_PASSWORD in {"", "Admin@123456"}:
+        logger.warning("DEFAULT_ADMIN_PASSWORD is using the public default value")
+
     yield
     await engine.dispose()
 
@@ -482,7 +522,11 @@ async def global_exception_handler(request: Request, exc: Exception):
         raise exc
     error_msg = str(exc) if str(exc) else "An unexpected error occurred"
     tb = traceback.format_exc()
-    print(f"[UNHANDLED ERROR] {error_msg}\n{tb}")
+    logger.error("[UNHANDLED ERROR] %s\n%s", error_msg, tb)
+    if settings.DEBUG:
+        content = {"detail": error_msg, "error_type": type(exc).__name__}
+    else:
+        content = {"detail": "An unexpected error occurred"}
     # Add CORS headers manually — CORSMiddleware doesn't always add them to 500 responses
     # Per CORS spec, Access-Control-Allow-Credentials: true cannot be used with origin *
     origin = request.headers.get("origin", "")
@@ -490,7 +534,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     cors_creds = "false" if cors_origin == "*" else "true"
     return JSONResponse(
         status_code=500,
-        content={"detail": error_msg, "error_type": type(exc).__name__},
+        content=content,
         headers={
             "Access-Control-Allow-Origin": cors_origin,
             "Access-Control-Allow-Credentials": cors_creds,
@@ -501,9 +545,9 @@ async def global_exception_handler(request: Request, exc: Exception):
 # Global rate limiter middleware
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    """Apply rate limiting to all API requests."""
-    if request.url.path.startswith("/api/"):
-        client_ip = request.client.host if request.client else "unknown"
+    """Apply rate limiting to API and maintenance routes."""
+    if request.url.path.startswith(("/api/", "/admin")):
+        client_ip = get_client_ip(request)
         allowed, remaining, reset_in = api_limiter.check(f"api:{client_ip}")
         if not allowed:
             return JSONResponse(
@@ -566,29 +610,84 @@ async def health_check():
     return {"status": "healthy", "version": "1.0.0"}
 
 
+@app.get("/ready")
+async def readiness_check():
+    """Readiness probe that verifies the database is reachable.
+
+    Results are cached briefly and coalesced so repeated probes cannot exhaust
+    the per-instance connection pool.
+    """
+    global _ready_checked_at, _ready_ok
+
+    now = time.monotonic()
+    if _ready_checked_at and now - _ready_checked_at < _READY_CACHE_SECONDS:
+        if _ready_ok:
+            return {"status": "ready", "database": "reachable"}
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "unreachable"},
+        )
+
+    async with _ready_lock:
+        now = time.monotonic()
+        if _ready_checked_at and now - _ready_checked_at < _READY_CACHE_SECONDS:
+            if _ready_ok:
+                return {"status": "ready", "database": "reachable"}
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": "unreachable"},
+            )
+
+        async def _ping() -> None:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        try:
+            await asyncio.wait_for(_ping(), timeout=5)
+            _ready_ok = True
+        except Exception as exc:
+            logger.warning("Readiness check failed: %s", type(exc).__name__)
+            _ready_ok = False
+
+        _ready_checked_at = time.monotonic()
+
+    if _ready_ok:
+        return {"status": "ready", "database": "reachable"}
+    return JSONResponse(
+        status_code=503,
+        content={"status": "not_ready", "database": "unreachable"},
+    )
+
+
 @app.post("/admin/seed-demo")
-async def manual_seed_demo():
+async def manual_seed_demo(_current_user=Depends(require_super_admin)):
     """Seed comprehensive demo data: user, products, offers, ledger entries, notifications."""
     try:
         result = await seed_demo_data()
         if "error" in result:
-            return JSONResponse(status_code=400, content=result)
+            logger.error("Demo seeding failed: %s", result["error"])
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Demo seeding failed"},
+            )
         return result
-    except Exception as e:
+    except Exception:
+        logger.exception("Demo seeding failed")
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Demo seeding failed: {str(e)}"},
+            content={"detail": "Demo seeding failed"},
         )
 
 
 @app.post("/admin/init-db")
-async def manual_init_db():
+async def manual_init_db(_current_user=Depends(require_super_admin)):
     """Manually trigger database initialization (create tables + seed data)."""
     try:
         await init_db()
         return {"message": "Database initialized successfully"}
-    except Exception as e:
+    except Exception:
+        logger.exception("Database initialization failed")
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Database initialization failed: {str(e)}"},
+            content={"detail": "Database initialization failed"},
         )
