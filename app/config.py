@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     DB_INIT_TIMEOUT_SECONDS: int = 20
     RUN_STARTUP_DB_INIT: bool = False
 
+    # Catalog caching (seconds)
+    CATALOG_CACHE_TTL_SECONDS: int = 60
+
     # JWT
     SECRET_KEY: str = "change-me-in-production"
     JWT_ALGORITHM: str = "HS256"

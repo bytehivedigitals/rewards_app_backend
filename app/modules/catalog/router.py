@@ -1,18 +1,54 @@
 """Catalog endpoints — categories, products, and offers."""
 
+import time
 from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
+from app.config import settings
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
-from app.dependencies import get_optional_current_user
-from app.models.product import Product, ProductCategory, Offer, ProductImage
+from app.models.product import Product, ProductCategory, Offer
 
 router = APIRouter(prefix="/catalog", tags=["Catalog"])
+
+# Catalog data is read-heavy and changes rarely. A short per-instance TTL cache
+# removes most database round trips on warm serverless instances.
+_CACHE_MAX_ENTRIES = 256
+_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _cache_get(key: tuple):
+    entry = _cache.get(key)
+    if entry is None:
+        return None
+    if entry[0] <= time.monotonic():
+        _cache.pop(key, None)
+        return None
+    return entry[1]
+
+
+def _cache_set(key: tuple, value: object) -> None:
+    if len(_cache) >= _CACHE_MAX_ENTRIES:
+        now = time.monotonic()
+        for stale_key in [k for k, v in _cache.items() if v[0] <= now]:
+            _cache.pop(stale_key, None)
+        while len(_cache) >= _CACHE_MAX_ENTRIES:
+            _cache.pop(next(iter(_cache)))
+    _cache[key] = (time.monotonic() + settings.CATALOG_CACHE_TTL_SECONDS, value)
+
+
+def _set_cache_headers(response: Response) -> None:
+    """Allow Vercel's edge cache (and clients) to serve catalog responses."""
+    ttl = settings.CATALOG_CACHE_TTL_SECONDS
+    response.headers["Cache-Control"] = (
+        f"public, max-age={ttl}, s-maxage={ttl}, "
+        f"stale-while-revalidate={ttl * 5}"
+    )
 
 
 def _product_to_dict(product: Product) -> dict:
@@ -66,15 +102,24 @@ def _product_to_dict(product: Product) -> dict:
 
 
 @router.get("/categories")
-async def list_categories(db: AsyncSession = Depends(get_db)):
+async def list_categories(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     """List all active product categories."""
+    _set_cache_headers(response)
+    cache_key = ("categories",)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     result = await db.execute(
         select(ProductCategory)
         .where(ProductCategory.status == "ACTIVE")
         .order_by(ProductCategory.display_order)
     )
     categories = result.scalars().all()
-    return [
+    items = [
         {
             "id": str(c.id),
             "name": c.name,
@@ -84,10 +129,13 @@ async def list_categories(db: AsyncSession = Depends(get_db)):
         }
         for c in categories
     ]
+    _cache_set(cache_key, items)
+    return items
 
 
 @router.get("/products")
 async def list_products(
+    response: Response,
     category_id: UUID | None = Query(None),
     search: str | None = Query(None, max_length=100),
     page: int = Query(1, ge=1),
@@ -95,46 +143,88 @@ async def list_products(
     db: AsyncSession = Depends(get_db),
 ):
     """List products with optional filters."""
-    query = select(Product).where(Product.status == "ACTIVE")
+    _set_cache_headers(response)
+    cache_key = (
+        "products",
+        str(category_id) if category_id else None,
+        search,
+        page,
+        limit,
+    )
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    filters = [Product.status == "ACTIVE"]
 
     if category_id:
-        query = query.where(Product.category_id == category_id)
+        filters.append(Product.category_id == category_id)
 
     if search:
         search_term = f"%{search}%"
-        query = query.where(
+        filters.append(
             Product.name.ilike(search_term) | Product.description.ilike(search_term)
         )
 
-    query = query.order_by(Product.created_at.desc())
-
-    # Count
-    count_query = select(func.count()).select_from(query.subquery())
-    total_result = await db.execute(count_query)
-    total = total_result.scalar() or 0
+    query = (
+        select(Product)
+        .where(*filters)
+        .options(
+            joinedload(Product.category),
+            joinedload(Product.images),
+            joinedload(Product.offers),
+        )
+        .order_by(Product.created_at.desc())
+    )
 
     offset = (page - 1) * limit
-    result = await db.execute(query.offset(offset).limit(limit))
-    products = result.scalars().all()
+    # Fetch the page, its relations, and the total row count in one round trip.
+    result = await db.execute(
+        query.add_columns(
+            func.count().over().label("total_count")
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+    rows = result.unique().all()
+    products = [row[0] for row in rows]
+    total = rows[0][1] if rows else 0
 
-    return {
+    # A page beyond the end has no rows to carry the window count.
+    if not rows and page > 1:
+        total = await db.scalar(
+            select(func.count()).select_from(Product).where(*filters)
+        ) or 0
+
+    payload = {
         "items": [_product_to_dict(p) for p in products],
         "total": total,
         "page": page,
         "limit": limit,
         "total_pages": (total + limit - 1) // limit if limit > 0 else 0,
     }
+    _cache_set(cache_key, payload)
+    return payload
 
 
 
 @router.get("/offers")
 async def list_active_offers(
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     """List all active offers/deals. Each offer includes the related product info."""
+    _set_cache_headers(response)
+    cache_key = ("offers",)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     now = datetime.now(timezone.utc)
     result = await db.execute(
-        select(Offer).where(
+        select(Offer)
+        .options(joinedload(Offer.product).joinedload(Product.category))
+        .where(
             and_(
                 Offer.status == "ACTIVE",
                 Offer.start_datetime <= now,
@@ -146,7 +236,7 @@ async def list_active_offers(
 
     items = []
     for offer in offers:
-        product = await db.get(Product, offer.product_id)
+        product = offer.product
         if not product or product.status != "ACTIVE":
             continue
         items.append({
@@ -160,7 +250,6 @@ async def list_active_offers(
             "start_datetime": offer.start_datetime.isoformat() if offer.start_datetime else None,
             "end_datetime": offer.end_datetime.isoformat() if offer.end_datetime else None,
             "status": offer.status,
-            "image_url": offer.image_url,
             "product": {
                 "id": str(product.id),
                 "name": product.name,
@@ -171,20 +260,31 @@ async def list_active_offers(
             },
         })
 
-    return {
+    payload = {
         "items": items,
         "total": len(items),
     }
+    _cache_set(cache_key, payload)
+    return payload
 
 
 @router.get("/offers/featured")
 async def list_featured_offers(
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     """Return up to 4 featured/active offers for the home screen banner."""
+    _set_cache_headers(response)
+    cache_key = ("offers", "featured")
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     now = datetime.now(timezone.utc)
     result = await db.execute(
-        select(Offer).where(
+        select(Offer)
+        .options(joinedload(Offer.product))
+        .where(
             and_(
                 Offer.status == "ACTIVE",
                 Offer.start_datetime <= now,
@@ -196,7 +296,7 @@ async def list_featured_offers(
 
     items = []
     for offer in offers:
-        product = await db.get(Product, offer.product_id)
+        product = offer.product
         if not product or product.status != "ACTIVE":
             continue
         items.append({
@@ -207,20 +307,39 @@ async def list_featured_offers(
             "image_url": offer.image_url,
             "valid_until": offer.end_datetime.strftime("%Y-%m-%d") if offer.end_datetime else None,
             "product_id": str(product.id),
-            "image_url": offer.image_url,
         })
 
-    return {"items": items, "total": len(items)}
+    payload = {"items": items, "total": len(items)}
+    _cache_set(cache_key, payload)
+    return payload
 
 
 @router.get("/products/{product_id}")
 async def get_product(
     product_id: str,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     """Get a single product's full details."""
-    result = await db.execute(select(Product).where(Product.id == product_id))
-    product = result.scalar_one_or_none()
+    _set_cache_headers(response)
+    cache_key = ("product", product_id)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    result = await db.execute(
+        select(Product)
+        .options(
+            joinedload(Product.category),
+            joinedload(Product.images),
+            joinedload(Product.offers),
+        )
+        .where(Product.id == product_id)
+    )
+    product = result.unique().scalar_one_or_none()
     if not product:
         raise NotFoundError("Product not found")
-    return _product_to_dict(product)
+
+    payload = _product_to_dict(product)
+    _cache_set(cache_key, payload)
+    return payload
