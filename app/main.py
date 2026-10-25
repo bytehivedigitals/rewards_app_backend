@@ -546,7 +546,14 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     """Apply rate limiting to API and maintenance routes."""
-    if request.url.path.startswith(("/api/", "/admin")):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    path = request.url.path
+    if path.startswith(("/api/", "/admin")):
+        # Auth routes have their own stricter rate limiting
+        if path.startswith("/api/auth/"):
+            response = await call_next(request)
+            return response
         client_ip = get_client_ip(request)
         allowed, remaining, reset_in = api_limiter.check(f"api:{client_ip}")
         if not allowed:

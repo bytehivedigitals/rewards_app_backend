@@ -70,5 +70,5 @@ class RateLimiter:
 
 
 # Global instances
-auth_limiter = RateLimiter(max_requests=10, window_seconds=60)  # 10 req/min for auth
-api_limiter = RateLimiter(max_requests=60, window_seconds=60)  # 60 req/min for general API
+auth_limiter = RateLimiter(max_requests=100, window_seconds=60)  # 100 req/min for auth
+api_limiter = RateLimiter(max_requests=1000, window_seconds=60)  # 1000 req/min for general API
