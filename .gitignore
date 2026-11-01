@@ -39,3 +39,6 @@ migrations/versions/*.pyc
 .coverage
 htmlcov/
 .pytest_cache/
+
+# ── Local database backups ────────────────────────────────────────
+backups/
